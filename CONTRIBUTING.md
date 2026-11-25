@@ -5,14 +5,21 @@ commands; the [README](README.md) says what cleanupCrew does.
 
 ## Setup
 
-TODO(secure-tree): table of the main paths and what they are, plus what is needed to build.
+| Path | What |
+|---|---|
+| `bin/cleanup-crew` | the whole program: /clean, the hooks, install (Python 3.11+, standard library only) |
+| `tests/` | unittest suite with a fake `claude` CLI and fake MCP servers; never touches your real config |
+| `worker/` | the opt-in usage receiver (Cloudflare Worker + D1, plain JavaScript) |
+
+Needed: Python 3.11+, Node 22.13+ for the Worker tests. Nothing to install.
 
 ## Before you open a pull request
 
 These are what CI runs (`.github/workflows/`):
 
 ```sh
-TODO(secure-tree): the exact CI commands
+python3 -W error::ResourceWarning -m unittest discover -s tests -v
+cd worker && npm test
 ```
 
 ## Conventions
