@@ -39,7 +39,8 @@ def stdio(n=3):
 class Base(unittest.TestCase):
     def setUp(self):
         self.saved = {k: os.environ.get(k) for k in ENV_KEYS}
-        self.tmp = Path(tempfile.mkdtemp(prefix="cleanup-crew-test-"))
+        # resolve(): on macOS /var is a link to /private/var, and a process cwd is the real path
+        self.tmp = Path(tempfile.mkdtemp(prefix="cleanup-crew-test-")).resolve()
         self.home = self.tmp / "home"
         (self.home / ".claude").mkdir(parents=True)
         self.proj = self.tmp / "proj"

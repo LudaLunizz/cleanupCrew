@@ -419,6 +419,7 @@ def _sse_events(lines):
 
 
 def _http_error(e: urllib.error.HTTPError) -> McpError:
+    e.close()
     if e.code in (401, 403):
         return McpError(f"needs a login (HTTP {e.code})")
     return McpError(f"HTTP {e.code}")
