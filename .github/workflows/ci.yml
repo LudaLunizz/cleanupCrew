@@ -1,0 +1,22 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  # bin/cleanup-crew: standard library only, Python 3.11+ (tomllib); Linux and macOS
+  python:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22" # the payload test checks records against worker/src/validate.js
+      - run: python3 -c 'import sys; print(sys.version); assert sys.version_info >= (3, 11)'
+      - run: python3 -W error::ResourceWarning -m unittest discover -s tests -v
+

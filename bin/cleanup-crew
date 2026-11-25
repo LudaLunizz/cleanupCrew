@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+"""cleanup-crew: /clean for Claude Code.
+
+/clean removes your own MCP servers (user and local scope; servers from a project's .mcp.json
+are switched off, the file is not edited), except the names on your keep-list. Anthropic's
+claude.ai connectors and servers that come with plugins are never touched. Every removed
+definition is backed up first; `/clean restore` puts it back.
+
+At /clean the removed servers are started once and asked for their tools (tools/list), so
+the tool knows what they would have loaded into each session. From then on every session that
+is used without them counts as saved. The count (a "cycle") ends when MCP comes back: a
+removed or new server is configured again, or a session calls an MCP tool that is not on the
+keep-list. The next /clean starts a new cycle from 0.
+
+Commands (also as /clean <command> inside Claude Code, where they cost 0 tokens):
+  clean [--dry-run]       remove the servers, start a new cycle
+  stats                   the current cycle and the totals
+  restore [NAME|all]      put the servers of the last /clean back (all, or one by name)
+  keep [NAME...]          show the keep-list, or add names to it
+  unkeep NAME...          take names off the keep-list
+  share on|off            opt-in anonymous usage counts for the public badge
+  send [--dry-run]        send the queued usage counts now
+  install | uninstall     set up / remove the /clean command and the hooks
+  hook EVENT              hook entry point (prompt, session-start, session-end, tool-use)
+
+Python 3.11+, standard library only. Linux and macOS.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+# Characters per token for tool definitions (JSON with English descriptions) and tool names.
+# An estimate: Claude's tokenizer is not public. README "How the count works" explains it.
+CHARS_PER_TOKEN = 3.0
+CONTEXT_TOKENS = 200_000  # for ENABLE_TOOL_SEARCH=auto:N (N percent of the context window)
+MEASURE_TIMEOUT = 30.0  # seconds per server
+DAY_RECORDS_MAX = 200  # the Worker keeps at most this many sessions per install per day
+SEND_AFTER = 24 * 3600  # a record of a session that never ended is sent after a day
+PROTOCOL = "2025-06-18"
+
+
+# ---------------------------------------------------------------------------------- paths
+
+
+def home() -> Path:
+    return Path(os.environ.get("HOME") or Path.home())
+
+
+def claude_dir() -> Path:
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(d) if d else home() / ".claude"
+
+
+def claude_json() -> Path:
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(d) / ".claude.json" if d else home() / ".claude.json"
+
+
+def config_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(home() / ".config")
+    return Path(base) / "cleanup-crew"
+
+
+def data_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or str(home() / ".local" / "share")
+    return Path(base) / "cleanup-crew"
+
+
+def claude_bin() -> str | None:
+    return os.environ.get("CLEANUP_CREW_CLAUDE") or shutil.which("claude")
+
+
+def now() -> float:
+    return float(os.environ.get("CLEANUP_CREW_NOW") or time.time())
+
+
+def iso(t: float) -> str:
+    return dt.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def from_iso(s: str) -> float:
+    return dt.datetime.fromisoformat(s).timestamp()
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path: Path, data) -> None:
+    """Write atomically: a crash never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------------- config
+
+
+@dataclass
+class Config:
+    keep: list[str] = field(default_factory=list)
+    share: bool = False
+    url: str = ""
+
+    @staticmethod
+    def path() -> Path:
+        return config_dir() / "config.toml"
+
+    @classmethod
+    def load(cls) -> Config:
+        try:
+            raw = tomllib.loads(cls.path().read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return cls()
+        usage = raw.get("usage", {})
+        return cls(
+            keep=[str(k) for k in raw.get("keep", [])],
+            share=bool(usage.get("share", False)),
+            url=str(usage.get("url", "")),
+        )
+
+    def save(self) -> None:
+        q = lambda s: json.dumps(s, ensure_ascii=False)  # noqa: E731 - a TOML basic string is a JSON string
+        text = (
+            "# cleanup-crew settings. /clean never removes the MCP servers named here.\n"
+            f"keep = [{', '.join(q(k) for k in self.keep)}]\n\n"
+            "[usage]\n"
+            "# Opt-in: send anonymous counts (no names, no paths) for the public badge.\n"
+            f"share = {'true' if self.share else 'false'}\n"
+            f"url = {q(self.url)}\n"
+        )
+        p = self.path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------------- state
+
+
+@contextlib.contextmanager
+def locked_state():
+    """The state file, locked: hooks of sessions running side by side write it too."""
+    d = data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_json(d / "state.json", {})
+        state.setdefault("version", 1)
+        state.setdefault("cycle", None)
+        state.setdefault("history", [])
+        state.setdefault("queue", [])
+        state.setdefault("seq", 0)
+        state.setdefault("sent", 0)
+        yield state
+        write_json(d / "state.json", state)
+
+
+def log(line: str) -> None:
+    d = data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "log.txt", "a", encoding="utf-8") as f:
+        f.write(f"{iso(now())} {line}\n")
+
+
+# -------------------------------------------------------------------------------- servers
+
+
+@dataclass
+class Server:
+    name: str
+    scope: str  # user | local | project
+    config: dict
+    project: str | None = None  # the folder for local and project scope
+
+    @property
+    def where(self) -> str:
+        return "user" if self.scope == "user" else f"{self.scope} {self.project}"
+
+
+def norm(name: str) -> str:
+    """A server name as it appears in tool names (mcp__<server>__<tool>)."""
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
+
+
+def settings_list(path: Path, key: str) -> list[str]:
+    try:
+        v = read_json(path, {}).get(key, [])
+    except (json.JSONDecodeError, AttributeError):
+        return []
+    return [str(x) for x in v] if isinstance(v, list) else []
+
+
+def project_mcp_off(project: str, entry: dict) -> set[str]:
+    """Servers of a project's .mcp.json that Claude Code will not start."""
+    off = set(entry.get("disabledMcpjsonServers") or [])
+    for p in (
+        claude_dir() / "settings.json",
+        Path(project) / ".claude" / "settings.json",
+        Path(project) / ".claude" / "settings.local.json",
+    ):
+        off.update(settings_list(p, "disabledMcpjsonServers"))
+    return off
+
+
+def find_servers() -> list[Server]:
+    """Every MCP server in the user's own config files that Claude Code would start.
+
+    claude.ai connectors (Anthropic's) and plugin servers are not in these files, so they are
+    never listed and never touched.
+    """
+    cj = read_json(claude_json(), {})
+    out = [Server(n, "user", c) for n, c in (cj.get("mcpServers") or {}).items()]
+    for project, entry in (cj.get("projects") or {}).items():
+        for n, c in (entry.get("mcpServers") or {}).items():
+            out.append(Server(n, "local", c, project))
+        mcp = Path(project) / ".mcp.json"
+        if mcp.is_file():
+            try:
+                servers = read_json(mcp, {}).get("mcpServers") or {}
+            except json.JSONDecodeError:
+                servers = {}
+            off = project_mcp_off(project, entry)
+            for n, c in servers.items():
+                if n not in off:
+                    out.append(Server(n, "project", c, project))
+    return out
+
+
+def applies_to(server: Server, cwd: str) -> bool:
+    if server.scope == "user":
+        return True
+    p = server.project or ""
+    return cwd == p or cwd.startswith(p.rstrip("/") + "/")
+
+
+def protected_tool(server_part: str, keep: list[str]) -> bool:
+    """MCP tool calls that do not end a cycle: Anthropic connectors, plugins, the keep-list."""
+    if server_part.startswith(("claude_ai_", "plugin_")):
+        return True
+    return server_part in {norm(k) for k in keep}
+
+
+# ------------------------------------------------------------------------------ measuring
+
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def expand(value):
+    """${VAR} and ${VAR:-default}, as Claude Code expands them in MCP configs."""
+    if isinstance(value, str):
+        return _VAR.sub(lambda m: os.environ.get(m.group(1), m.group(2) or ""), value)
+    if isinstance(value, list):
+        return [expand(v) for v in value]
+    if isinstance(value, dict):
+        return {k: expand(v) for k, v in value.items()}
+    return value
+
+
+class McpError(Exception):
+    pass
+
+
+def _rpc(i: int, method: str, params: dict | None = None) -> dict:
+    msg = {"jsonrpc": "2.0", "id": i, "method": method}
+    if params is not None:
+        msg["params"] = params
+    return msg
+
+
+INIT_PARAMS = {
+    "protocolVersion": PROTOCOL,
+    "capabilities": {},
+    "clientInfo": {"name": "cleanup-crew", "version": VERSION},
+}
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+class Session:
+    """Ask one server for its tools. Subclasses carry the messages."""
+
+    def request(self, msg: dict, deadline: float) -> dict:
+        raise NotImplementedError
+
+    def notify(self, msg: dict) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def tools(self, deadline: float) -> tuple[list[dict], str]:
+        init = self.request(_rpc(1, "initialize", INIT_PARAMS), deadline)
+        if "error" in init:
+            raise McpError(f"initialize: {init['error'].get('message', init['error'])}")
+        instructions = (init.get("result") or {}).get("instructions") or ""
+        self.notify(INITIALIZED)
+        tools: list[dict] = []
+        cursor = None
+        for i in range(2, 102):  # at most 100 pages
+            reply = self.request(_rpc(i, "tools/list", {"cursor": cursor} if cursor else {}), deadline)
+            if "error" in reply:
+                raise McpError(f"tools/list: {reply['error'].get('message', reply['error'])}")
+            result = reply.get("result") or {}
+            tools.extend(result.get("tools") or [])
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+        return tools, str(instructions)
+
+
+class StdioSession(Session):
+    def __init__(self, cfg: dict, cwd: str | None):
+        cmd = [expand(cfg["command"]), *expand(cfg.get("args") or [])]
+        env = dict(os.environ)
+        env.update({k: str(v) for k, v in expand(cfg.get("env") or {}).items()})
+        wd = cwd if cwd and os.path.isdir(cwd) else str(home())
+        try:
+            self.proc = subprocess.Popen(
+                cmd, cwd=wd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError as e:
+            raise McpError(f"cannot start {cmd[0]}: {e.strerror or e}") from e
+        self.lines: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        assert self.proc.stdout
+        for raw in self.proc.stdout:
+            self.lines.put(raw)
+        self.lines.put(None)
+
+    def notify(self, msg: dict) -> None:
+        assert self.proc.stdin
+        try:
+            self.proc.stdin.write((json.dumps(msg) + "\n").encode())
+            self.proc.stdin.flush()
+        except OSError as e:
+            raise McpError("server closed its input") from e
+
+    def request(self, msg: dict, deadline: float) -> dict:
+        self.notify(msg)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise McpError("no answer in time")
+            try:
+                raw = self.lines.get(timeout=left)
+            except queue.Empty:
+                raise McpError("no answer in time") from None
+            if raw is None:
+                raise McpError("server exited")
+            try:
+                reply = json.loads(raw)
+            except json.JSONDecodeError:
+                continue  # a log line on stdout
+            if isinstance(reply, dict) and reply.get("id") == msg["id"]:
+                return reply
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                os.killpg(self.proc.pid, 15)
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    os.killpg(self.proc.pid, 9)
+        with contextlib.suppress(OSError):
+            if self.proc.stdout:
+                self.proc.stdout.close()
+
+
+def _sse_events(lines):
+    """(event, data) pairs from an iterator of SSE byte lines."""
+    event, data = "message", []
+    for raw in lines:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            if data:
+                yield event, "\n".join(data)
+            event, data = "message", []
+        elif line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+    if data:
+        yield event, "\n".join(data)
+
+
+def _http_error(e: urllib.error.HTTPError) -> McpError:
+    if e.code in (401, 403):
+        return McpError(f"needs a login (HTTP {e.code})")
+    return McpError(f"HTTP {e.code}")
+
+
+class HttpSession(Session):
+    """Streamable HTTP: every message is a POST; the answer is JSON or an SSE stream."""
+
+    def __init__(self, cfg: dict):
+        self.url = expand(cfg["url"])
+        self.headers = {k: str(v) for k, v in expand(cfg.get("headers") or {}).items()}
+        self.sid: str | None = None
+
+    def _post(self, msg: dict, deadline: float):
+        h = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": PROTOCOL,
+            **self.headers,
+        }
+        if self.sid:
+            h["Mcp-Session-Id"] = self.sid
+        req = urllib.request.Request(self.url, data=json.dumps(msg).encode(), headers=h, method="POST")
+        try:
+            return urllib.request.urlopen(req, timeout=max(deadline - time.monotonic(), 0.1))
+        except urllib.error.HTTPError as e:
+            raise _http_error(e) from e
+        except (urllib.error.URLError, OSError) as e:
+            raise McpError(f"cannot reach {urllib.parse.urlsplit(self.url).netloc}") from e
+
+    def notify(self, msg: dict) -> None:
+        with contextlib.suppress(McpError), self._post(msg, time.monotonic() + 10):
+            pass
+
+    def request(self, msg: dict, deadline: float) -> dict:
+        with self._post(msg, deadline) as r:
+            self.sid = r.headers.get("Mcp-Session-Id") or self.sid
+            if "text/event-stream" in (r.headers.get("Content-Type") or ""):
+                for _, data in _sse_events(r):
+                    with contextlib.suppress(json.JSONDecodeError):
+                        reply = json.loads(data)
+                        if isinstance(reply, dict) and reply.get("id") == msg["id"]:
+                            return reply
+                raise McpError("stream ended without an answer")
+            return json.loads(r.read() or b"{}")
+
+
+class SseSession(Session):
+    """The older HTTP+SSE transport: answers come on a GET stream, messages go to its endpoint."""
+
+    def __init__(self, cfg: dict):
+        self.url = expand(cfg["url"])
+        self.headers = {k: str(v) for k, v in expand(cfg.get("headers") or {}).items()}
+        self.events: queue.Queue = queue.Queue()
+        req = urllib.request.Request(self.url, headers={"Accept": "text/event-stream", **self.headers})
+        try:
+            self.stream = urllib.request.urlopen(req, timeout=MEASURE_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            raise _http_error(e) from e
+        except (urllib.error.URLError, OSError) as e:
+            raise McpError(f"cannot reach {urllib.parse.urlsplit(self.url).netloc}") from e
+        threading.Thread(target=self._read, daemon=True).start()
+        self.endpoint = self._wait_endpoint(time.monotonic() + MEASURE_TIMEOUT)
+
+    def _read(self) -> None:
+        with contextlib.suppress(Exception):
+            for ev in _sse_events(self.stream):
+                self.events.put(ev)
+        self.events.put(None)
+
+    def _next(self, deadline: float):
+        try:
+            ev = self.events.get(timeout=max(deadline - time.monotonic(), 0.01))
+        except queue.Empty:
+            raise McpError("no answer in time") from None
+        if ev is None:
+            raise McpError("stream closed")
+        return ev
+
+    def _wait_endpoint(self, deadline: float) -> str:
+        while True:
+            event, data = self._next(deadline)
+            if event == "endpoint":
+                return urllib.parse.urljoin(self.url, data.strip())
+
+    def notify(self, msg: dict) -> None:
+        h = {"Content-Type": "application/json", **self.headers}
+        req = urllib.request.Request(self.endpoint, data=json.dumps(msg).encode(), headers=h, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=10).close()
+        except urllib.error.HTTPError as e:
+            raise _http_error(e) from e
+        except (urllib.error.URLError, OSError) as e:
+            raise McpError("cannot post to the server") from e
+
+    def request(self, msg: dict, deadline: float) -> dict:
+        self.notify(msg)
+        while True:
+            _, data = self._next(deadline)
+            with contextlib.suppress(json.JSONDecodeError):
+                reply = json.loads(data)
+                if isinstance(reply, dict) and reply.get("id") == msg["id"]:
+                    return reply
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.stream.close()
+
+
+@dataclass
+class Cost:
+    tools: int = 0
+    full: int = 0  # name + description + input schema of every tool, plus server instructions
+    names: int = 0  # what a deferred list holds: the tool names, plus server instructions
+    error: str = ""
+
+    @property
+    def measured(self) -> bool:
+        return not self.error
+
+
+def tokens(chars: int) -> int:
+    return round(chars / CHARS_PER_TOKEN)
+
+
+def cost_of(server_name: str, tools: list[dict], instructions: str) -> Cost:
+    full = names = len(instructions)
+    for t in tools:
+        name = f"mcp__{norm(server_name)}__{t.get('name', '')}"
+        definition = {
+            "name": name,
+            "description": t.get("description") or "",
+            "input_schema": t.get("inputSchema") or {"type": "object"},
+        }
+        full += len(json.dumps(definition, ensure_ascii=False, separators=(",", ":")))
+        names += len(name) + 1
+    return Cost(tools=len(tools), full=tokens(full), names=tokens(names))
+
+
+def measure(server: Server) -> Cost:
+    cfg = server.config
+    kind = cfg.get("type") or ("stdio" if "command" in cfg else "http")
+    deadline = time.monotonic() + MEASURE_TIMEOUT
+    try:
+        if kind == "stdio":
+            s: Session = StdioSession(cfg, server.project)
+        elif kind == "http":
+            s = HttpSession(cfg)
+        elif kind == "sse":
+            s = SseSession(cfg)
+        else:
+            return Cost(error=f"unknown type {kind}")
+        try:
+            tools, instructions = s.tools(deadline)
+        finally:
+            s.close()
+    except McpError as e:
+        return Cost(error=str(e))
+    except (KeyError, TypeError, ValueError) as e:
+        return Cost(error=f"odd config or answer ({e.__class__.__name__})")
+    return cost_of(server.name, tools, instructions)
+
+
+def tool_search_basis(full_total: int) -> str:
+    """'deferred' when Claude Code loads only tool names (tool search on), else 'full'."""
+    v = os.environ.get("ENABLE_TOOL_SEARCH")
+    if v is None:
+        v = (read_json(claude_dir() / "settings.json", {}).get("env") or {}).get("ENABLE_TOOL_SEARCH")
+    v = (str(v) if v is not None else "true").strip().lower()
+    if v in ("false", "0", "no", "off"):
+        return "full"
+    if v.startswith("auto"):
+        pct = 10.0
+        if ":" in v:
+            with contextlib.suppress(ValueError):
+                pct = float(v.split(":", 1)[1])
+        return "deferred" if full_total > CONTEXT_TOKENS * pct / 100 else "full"
+    return "deferred"
+
+
+# ------------------------------------------------------------------------- removing them
+
+
+def removed_dir() -> Path:
+    return data_dir() / "removed"
+
+
+def run_claude(args: list[str], cwd: str | None) -> tuple[bool, str]:
+    exe = claude_bin()
+    if not exe:
+        return False, "the claude command was not found"
+    wd = cwd if cwd and os.path.isdir(cwd) else str(home())
+    try:
+        r = subprocess.run([exe, *args], cwd=wd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return r.returncode == 0, (r.stderr or r.stdout).strip()
+
+
+def set_mcpjson_off(project: str, name: str, off: bool) -> None:
+    """Switch a .mcp.json server off (or on again) in the project's settings.local.json."""
+    p = Path(project) / ".claude" / "settings.local.json"
+    data = read_json(p, {})
+    names = [n for n in data.get("disabledMcpjsonServers", []) if n != name]
+    if off:
+        names.append(name)
+        data["enabledMcpjsonServers"] = [n for n in data.get("enabledMcpjsonServers", []) if n != name]
+    if names:
+        data["disabledMcpjsonServers"] = names
+    else:
+        data.pop("disabledMcpjsonServers", None)
+    write_json(p, data)
+
+
+def remove(server: Server) -> str:
+    """'' when gone, else why not."""
+    if server.scope == "project":
+        set_mcpjson_off(server.project or "", server.name, True)
+        return ""
+    ok, msg = run_claude(["mcp", "remove", "-s", server.scope, server.name], server.project)
+    return "" if ok else (msg or "claude mcp remove failed")
+
+
+def restore_one(entry: dict) -> str:
+    s = Server(entry["name"], entry["scope"], entry["config"], entry.get("project"))
+    if s.scope == "project":
+        set_mcpjson_off(s.project or "", s.name, False)
+        return ""
+    ok, msg = run_claude(["mcp", "add-json", "-s", s.scope, s.name, json.dumps(s.config)], s.project)
+    return "" if ok else (msg or "claude mcp add-json failed")
+
+
+# ------------------------------------------------------------------------------- counting
+
+
+def fmt(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 10_000:
+        return f"{n / 1000:.0f}k"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def end_cycle(state: dict, reason: str) -> None:
+    c = state.get("cycle")
+    if not c or c.get("ended"):
+        return
+    c["ended"] = iso(now())
+    c["end_reason"] = reason
+    summary = {k: v for k, v in c.items() if k != "sessions"}
+    summary["sessions"] = len(c.get("sessions", []))
+    state["history"].append(summary)
+    state["cycle"] = None
+    log(f"cycle {c['n']} ended: {reason} ({summary['sessions']} sessions, {c['saved']} tokens)")
+
+
+def _ps(pid: int, *fields: str) -> str:
+    """One -o per field with an empty header each: `-o a=,b=` still prints a header in some ps."""
+    cmd = ["ps"]
+    for f in fields:
+        cmd += ["-o", f"{f}="]
+    try:
+        r = subprocess.run([*cmd, "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    lines = [x for x in r.stdout.splitlines() if x.strip()]
+    return lines[-1].strip() if lines else ""
+
+
+def _etime_seconds(s: str) -> int | None:
+    """ps etime: [[dd-]hh:]mm:ss."""
+    m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", s.strip())
+    if not m:
+        return None
+    d, h, mi, se = (int(x) if x else 0 for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + se
+
+
+def claude_started() -> float | None:
+    """When the Claude Code process that runs this hook started (None if not found).
+
+    A process keeps the MCP servers it started with, also after /clear, so a session only
+    counts when its process started after the /clean.
+    """
+    override = os.environ.get("CLEANUP_CREW_PROCESS_START")
+    if override:
+        return float(override)
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            return None
+        parts = _ps(pid, "ppid", "etime", "comm").split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            return None
+        ppid, etime, comm = parts
+        args = _ps(pid, "args")
+        if "claude" in Path(comm).name.lower() or re.search(r"(^|[/ ])claude(\s|$)|claude-code", args):
+            secs = _etime_seconds(etime)
+            return None if secs is None else now() - secs
+        pid = int(ppid)
+    return None
+
+
+def count_session(state: dict, session_id: str) -> bool:
+    c = state.get("cycle")
+    if not c or not session_id or session_id == c.get("start_session"):
+        return False
+    if session_id in c["sessions"]:
+        return False
+    started = claude_started()
+    if started is not None and started < from_iso(c["started"]):
+        # this process still has the old servers loaded
+        log(f"session {session_id[:8]} not counted: its Claude Code started {iso(started)}, before the /clean")
+        return False
+    c["sessions"].append(session_id)
+    c["saved"] += c["per_session"]
+    state["seq"] += 1
+    rec = {
+        "seq": state["seq"], "sid": session_id, "day": dt.date.fromtimestamp(now()).isoformat(),
+        "at": now(), "ended": False, "cycle": c["n"], "servers": len(c["servers"]), "tools": c["tools"],
+        "tokens": c["per_session"], "full_tokens": c["full"], "basis": c["basis"], "exact": 0,
+    }
+    state["queue"].append(rec)
+    with open(data_dir() / "usage.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({k: v for k, v in rec.items() if k not in ("sid", "at", "ended")}) + "\n")
+    return True
+
+
+def uncount_session(state: dict, session_id: str) -> None:
+    c = state.get("cycle")
+    if not c or session_id not in c.get("sessions", []):
+        return
+    c["sessions"].remove(session_id)
+    c["saved"] -= c["per_session"]
+    state["queue"] = [r for r in state["queue"] if r.get("sid") != session_id]
+    with open(data_dir() / "usage.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"revoked_session_of_cycle": c["n"], "tokens": -c["per_session"]}) + "\n")
+
+
+# --------------------------------------------------------------------------------- /clean
+
+
+def do_clean(cwd: str, session_id: str = "", dry_run: bool = False) -> str:
+    cfg = Config.load()
+    keep = set(cfg.keep)
+    servers = find_servers()
+    targets = [s for s in servers if s.name not in keep]
+    kept = sorted({s.name for s in servers if s.name in keep})
+    keep_line = (
+        f"Kept (keep-list): {', '.join(kept)}. " if kept else ""
+    ) + "Anthropic's claude.ai connectors and plugin servers are never touched."
+    if not targets:
+        out = ["cleanupCrew: nothing to clean, no MCP servers of your own are set up.", keep_line]
+        with locked_state() as state:
+            if state["cycle"]:
+                out.append(status_line(state["cycle"]))
+        return "\n".join(out)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        costs = list(pool.map(measure, targets))
+    full_total = sum(c.full for c in costs)
+    basis = tool_search_basis(full_total)
+    per = lambda c: c.names if basis == "deferred" else c.full  # noqa: E731
+
+    rows = []
+    for s, c in zip(targets, costs):
+        what = f"{c.tools} tools, ~{fmt(per(c))} tokens (full {fmt(c.full)})" if c.measured else f"not measured: {c.error}"
+        rows.append(f"  {s.scope:<7} {s.name:<24} {what}" + (f"  [{s.project}]" if s.project else ""))
+    per_session = sum(per(c) for c in costs)
+    n_tools = sum(c.tools for c in costs)
+    basis_text = (
+        "tool search is on, so Claude Code loads only the tool names" if basis == "deferred"
+        else "tool search is off, so Claude Code loads the full definitions"
+    )
+    if dry_run:
+        return "\n".join([
+            f"cleanupCrew (dry run): /clean would remove {len(targets)} MCP server(s), {n_tools} tools:",
+            *rows,
+            keep_line,
+            f"That is ~{fmt(per_session)} tokens per session ({basis_text}); "
+            f"{fmt(full_total)} with full definitions.",
+        ])
+
+    stamp = dt.datetime.fromtimestamp(now()).strftime("%Y%m%d-%H%M%S")
+    backup = removed_dir() / stamp
+    removed, failed = [], []
+    for i, (s, c) in enumerate(zip(targets, costs)):
+        entry = {"name": s.name, "scope": s.scope, "project": s.project, "config": s.config,
+                 "tools": c.tools, "full": c.full, "names": c.names, "error": c.error}
+        write_json(backup / f"{i:02d}-{s.scope}-{norm(s.name)}.json", entry)
+        why = remove(s)
+        (failed if why else removed).append((s, c, why, rows[i]))
+        log(f"remove {s.where} {s.name}: {'ok' if not why else why}")
+    if not removed:
+        return "cleanupCrew: could not remove anything:\n" + "\n".join(
+            f"  {s.name}: {why}" for s, _, why, _ in failed
+        )
+
+    with locked_state() as state:
+        old = state["cycle"]
+        if old:
+            end_cycle(state, "new /clean")
+        n = 1 + max([h["n"] for h in state["history"]] + [0])
+        state["cycle"] = {
+            "n": n, "started": iso(now()), "start_session": session_id,
+            "per_session": sum(per(c) for _, c, _, _ in removed), "full": sum(c.full for _, c, _, _ in removed),
+            "basis": basis, "servers": [s.name for s, _, _, _ in removed],
+            "tools": sum(c.tools for _, c, _, _ in removed), "backup": str(backup),
+            "unmeasured": [s.name for s, c, _, _ in removed if not c.measured],
+            "sessions": [], "saved": 0, "ended": None, "end_reason": None,
+        }
+        cyc = state["cycle"]
+
+    out = [f"cleanupCrew: removed {len(removed)} MCP server(s), {cyc['tools']} tools:"]
+    out += [row for _, _, _, row in removed]
+    if failed:
+        out.append("Not removed:")
+        out += [f"  {s.name}: {why}" for s, _, why, _ in failed]
+    out.append(keep_line)
+    out.append(
+        f"Cycle {cyc['n']} starts at 0: each new session without them saves ~{fmt(cyc['per_session'])} tokens "
+        f"({basis_text}; {fmt(cyc['full'])} with full definitions)."
+    )
+    if cyc["unmeasured"]:
+        out.append(f"Counted as 0 because they could not be measured: {', '.join(cyc['unmeasured'])}.")
+    out.append("This session keeps them until Claude Code restarts. Undo: /clean restore")
+    return "\n".join(out)
+
+
+def status_line(c: dict) -> str:
+    return (
+        f"Cycle {c['n']} (since {c['started'][:16].replace('T', ' ')}): {len(c['sessions'])} session(s) "
+        f"without {', '.join(c['servers'])}, ~{fmt(c['saved'])} tokens saved "
+        f"(~{fmt(c['per_session'])} per session)."
+    )
+
+
+def do_stats() -> str:
+    cfg = Config.load()
+    with locked_state() as state:
+        c = state["cycle"]
+        hist = state["history"]
+        queued = len(state["queue"])
+        sent = state["sent"]
+    out = ["cleanupCrew"]
+    out.append(status_line(c) if c else "No cycle running: the next /clean starts one.")
+    done_saved = sum(h["saved"] for h in hist)
+    done_sessions = sum(h["sessions"] for h in hist)
+    total = done_saved + (c["saved"] if c else 0)
+    sessions = done_sessions + (len(c["sessions"]) if c else 0)
+    out.append(f"All cycles: {len(hist) + (1 if c else 0)}, {sessions} session(s), ~{fmt(total)} tokens saved.")
+    for h in hist[-5:]:
+        out.append(f"  cycle {h['n']}: {h['sessions']} session(s), ~{fmt(h['saved'])} tokens, ended: {h['end_reason']}")
+    out.append(
+        f"Keep-list: {', '.join(cfg.keep) or '(empty)'}. Sharing for the badge: "
+        + (f"on ({sent} sent, {queued} queued)." if cfg.share else "off (/clean share on).")
+    )
+    return "\n".join(out)
+
+
+def do_restore(which: str) -> str:
+    with locked_state() as state:
+        c = state["cycle"]
+        backup = c.get("backup") if c else None
+        if not backup and state["history"]:
+            backup = state["history"][-1].get("backup")
+    if not backup or not Path(backup).is_dir():
+        return "cleanupCrew: no /clean to undo."
+    entries = [read_json(p, {}) for p in sorted(Path(backup).glob("*.json"))]
+    if which and which != "all":
+        entries = [e for e in entries if e.get("name") == which]
+        if not entries:
+            return f"cleanupCrew: {which} was not removed by the last /clean."
+    present = {(s.name, s.scope, s.project) for s in find_servers()}
+    done, failed = [], []
+    for e in entries:
+        if (e["name"], e["scope"], e.get("project")) in present:
+            continue
+        why = restore_one(e)
+        (failed if why else done).append((e["name"], why))
+        log(f"restore {e['scope']} {e['name']}: {'ok' if not why else why}")
+    if done:
+        with locked_state() as state:
+            end_cycle(state, f"restored {', '.join(n for n, _ in done)}")
+    out = [f"cleanupCrew: restored {', '.join(n for n, _ in done)}." if done else "cleanupCrew: nothing to restore."]
+    out += [f"  {n}: {why}" for n, why in failed]
+    if done:
+        out.append("They load again from the next session; the count stopped (the next /clean starts at 0).")
+    return "\n".join(out)
+
+
+def do_keep(names: list[str], add: bool) -> str:
+    cfg = Config.load()
+    if add:
+        cfg.keep += [n for n in names if n not in cfg.keep]
+    else:
+        cfg.keep = [k for k in cfg.keep if k not in names]
+    if names:
+        cfg.save()
+    return f"cleanupCrew keep-list: {', '.join(cfg.keep) or '(empty)'}"
+
+
+def do_share(arg: str) -> str:
+    cfg = Config.load()
+    if arg in ("on", "off"):
+        cfg.share = arg == "on"
+        cfg.save()
+    url = cfg.url or "(no url set: put the Worker address in config.toml, [usage] url)"
+    return f"cleanupCrew sharing: {'on' if cfg.share else 'off'}, {url}"
+
+
+# ---------------------------------------------------------------------------------- usage
+
+
+def install_id() -> str:
+    p = data_dir() / "usage-id"
+    try:
+        v = p.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{16}", v):
+            return v
+    except FileNotFoundError:
+        pass
+    v = secrets.token_hex(8)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(v + "\n")
+    return v
+
+
+def payload(records: list[dict]) -> dict:
+    keys = ("seq", "day", "cycle", "servers", "tools", "tokens", "full_tokens", "basis", "exact")
+    iid = install_id()
+    return {"schema": 1, "sessions": [{"v": 1, "id": iid, **{k: r[k] for k in keys}} for r in records]}
+
+
+def do_send(dry_run: bool = False, quiet: bool = False) -> str:
+    cfg = Config.load()
+    with locked_state() as state:
+        ready = [r for r in state["queue"] if r["ended"] or now() - r["at"] > SEND_AFTER]
+        ready = [r for r in ready if r["servers"] >= 1][:200]
+    if not ready:
+        return "cleanupCrew: nothing to send."
+    body = payload(ready)
+    if dry_run:
+        return json.dumps(body, indent=2)
+    if not cfg.share or not cfg.url:
+        return "cleanupCrew: sharing is off (/clean share on, and a url in config.toml)."
+    req = urllib.request.Request(
+        cfg.url.rstrip("/") + "/v1/usage", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": f"cleanup-crew/{VERSION}"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            reply = json.loads(r.read() or b"{}")
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+        return f"cleanupCrew: send failed ({e}); kept for next time."
+    if not reply.get("ok"):
+        return f"cleanupCrew: the server refused: {reply.get('error')}"
+    sent = {r["seq"] for r in ready}
+    with locked_state() as state:
+        state["queue"] = [r for r in state["queue"] if r["seq"] not in sent]
+        state["sent"] += len(sent)
+    return f"cleanupCrew: sent {len(sent)} session record(s) ({reply.get('new', 0)} new)."
+
+
+def send_in_background() -> None:
+    """Send without making Claude Code wait: a detached child does it."""
+    cfg = Config.load()
+    if not (cfg.share and cfg.url):
+        return
+    with contextlib.suppress(OSError):
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "send", "--quiet"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+# ---------------------------------------------------------------------------------- hooks
+
+CLEAN = re.compile(r"^\s*/clean(?:\s+(.*))?$", re.S)
+
+
+def handle_command(args: list[str], cwd: str, session_id: str) -> str:
+    cmd, rest = (args[0], args[1:]) if args else ("", [])
+    if cmd in ("", "now", "run"):
+        return do_clean(cwd, session_id)
+    if cmd in ("dry", "dry-run", "--dry-run", "preview"):
+        return do_clean(cwd, session_id, dry_run=True)
+    if cmd in ("stats", "status"):
+        return do_stats()
+    if cmd in ("restore", "undo"):
+        return do_restore(rest[0] if rest else "all")
+    if cmd == "keep":
+        return do_keep(rest, True)
+    if cmd == "unkeep":
+        return do_keep(rest, False)
+    if cmd == "share":
+        return do_share(rest[0] if rest else "")
+    if cmd == "send":
+        return do_send(dry_run="--dry-run" in rest)
+    return (
+        "cleanupCrew commands: /clean, /clean dry, /clean stats, /clean restore [NAME|all], "
+        "/clean keep [NAME...], /clean unkeep NAME..., /clean share on|off, /clean send"
+    )
+
+
+def hook(event: str) -> int:
+    """Never fails: a hook error must not get in the way of the user's session."""
+    try:
+        return _hook(event)
+    except Exception as e:  # noqa: BLE001
+        with contextlib.suppress(Exception):
+            log(f"hook {event} failed: {e.__class__.__name__}: {e}")
+        return 0
+
+
+def _hook(event: str) -> int:
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return 0
+    sid = str(data.get("session_id") or "")
+    cwd = str(data.get("cwd") or os.getcwd())
+    if event == "prompt":
+        m = CLEAN.match(str(data.get("prompt") or ""))
+        if m:
+            text = handle_command((m.group(1) or "").split(), cwd, sid)
+            # Blocking keeps the prompt from reaching the model: the report costs 0 tokens.
+            print(json.dumps({"decision": "block", "reason": text}))
+            return 0
+        with locked_state() as state:
+            count_session(state, sid)
+        return 0
+    if event == "session-start":
+        keep = Config.load().keep
+        back = sorted({s.name for s in find_servers() if s.name not in keep and applies_to(s, cwd)})
+        with locked_state() as state:
+            if back and state["cycle"]:
+                end_cycle(state, f"MCP server(s) back: {', '.join(back)}")
+        send_in_background()
+        return 0
+    if event == "session-end":
+        with locked_state() as state:
+            for r in state["queue"]:
+                if r["sid"] == sid:
+                    r["ended"] = True
+        return 0
+    if event == "tool-use":
+        name = str(data.get("tool_name") or "")
+        if name.startswith("mcp__"):
+            server = name[5:].split("__", 1)[0]
+            if not protected_tool(server, Config.load().keep):
+                with locked_state() as state:
+                    if state["cycle"]:
+                        uncount_session(state, sid)
+                        end_cycle(state, f"MCP tool used: {name}")
+        return 0
+    return 0
+
+
+# -------------------------------------------------------------------------------- install
+
+COMMAND_MD = """---
+description: Remove excess MCP servers and count the tokens it saves (cleanupCrew)
+argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | share on|off]"
+disable-model-invocation: true
+---
+The cleanupCrew hook handles /clean before it reaches you, so you normally never see this.
+If you do, the hook is not installed: run `cleanup-crew $ARGUMENTS` (or `cleanup-crew clean`
+when there are no arguments) and show its output to the user word for word. Do nothing else.
+"""
+
+HOOKS = {
+    "UserPromptSubmit": (None, "prompt", 180),
+    "SessionStart": (None, "session-start", 15),
+    "SessionEnd": (None, "session-end", 15),
+    "PostToolUse": ("mcp__.*", "tool-use", 15),
+}
+MARK = re.compile(r"cleanup-crew\"? hook ")
+
+
+def _strip_hooks(settings: dict) -> None:
+    hooks = settings.get("hooks") or {}
+    for event in list(hooks):
+        groups = []
+        for g in hooks[event]:
+            g = dict(g)
+            g["hooks"] = [h for h in g.get("hooks", []) if not MARK.search(str(h.get("command", "")))]
+            if g["hooks"]:
+                groups.append(g)
+        if groups:
+            hooks[event] = groups
+        else:
+            del hooks[event]
+    if "hooks" in settings and not hooks:
+        del settings["hooks"]
+
+
+def do_install(uninstall: bool = False) -> str:
+    bin_path = home() / ".local" / "bin" / "cleanup-crew"
+    settings_path = claude_dir() / "settings.json"
+    cmd_path = claude_dir() / "commands" / "clean.md"
+    settings = read_json(settings_path, {})
+    if settings_path.exists():
+        shutil.copy2(settings_path, settings_path.with_name("settings.json.bak-cleanup-crew"))
+    _strip_hooks(settings)
+    if uninstall:
+        write_json(settings_path, settings)
+        cmd_path.unlink(missing_ok=True)
+        return (f"cleanupCrew: hooks and /clean removed (backup settings.json.bak-cleanup-crew). "
+                f"{bin_path} and {data_dir()} are left in place.")
+    me = Path(__file__).resolve()
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    if me != bin_path.resolve():
+        shutil.copy2(me, bin_path)
+        bin_path.chmod(0o755)
+    hooks = settings.setdefault("hooks", {})
+    for event, (matcher, arg, timeout) in HOOKS.items():
+        group: dict = {"hooks": [{"type": "command", "command": f'"$HOME/.local/bin/cleanup-crew" hook {arg}',
+                                  "timeout": timeout}]}
+        if matcher:
+            group = {"matcher": matcher, **group}
+        hooks.setdefault(event, []).append(group)
+    write_json(settings_path, settings)
+    cmd_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd_path.write_text(COMMAND_MD, encoding="utf-8")
+    return (f"cleanupCrew {VERSION} installed: {bin_path}, {cmd_path}, 4 hooks in {settings_path} "
+            "(backup settings.json.bak-cleanup-crew). Restart Claude Code, then type /clean.")
+
+
+# ----------------------------------------------------------------------------------- main
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if argv[0] in ("-V", "--version"):
+        print(f"cleanup-crew {VERSION}")
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "hook":
+        return hook(rest[0] if rest else "")
+    if cmd in ("install", "uninstall"):
+        print(do_install(uninstall=cmd == "uninstall"))
+        return 0
+    if cmd == "send" and "--quiet" in rest:
+        do_send()
+        return 0
+    if cmd == "clean":
+        print(do_clean(os.getcwd(), "", dry_run="--dry-run" in rest or "dry" in rest))
+        return 0
+    print(handle_command([cmd, *rest], os.getcwd(), ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

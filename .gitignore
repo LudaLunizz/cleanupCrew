@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+node_modules/
+worker/.wrangler/
+worker/wrangler.local.toml
