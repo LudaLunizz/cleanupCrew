@@ -403,6 +403,27 @@ class Usage(Base):
         self.assertEqual(len(got[-1]["sessions"]), 1)
         self.assertEqual(self.state()["queue"], [])
         self.assertEqual(self.state()["sent"], 1)
+        # once a day by default: the clock starts at the send that went through
+        cfg = cc.Config.load()
+        self.assertEqual(cfg.every, "day")
+        self.assertEqual(self.state()["last_send"], 1800000000)
+        self.assertFalse(cc.send_due(cfg))
+        os.environ["CLEANUP_CREW_NOW"] = str(1800000000 + 24 * 3600)
+        self.assertTrue(cc.send_due(cfg))
+        os.environ["CLEANUP_CREW_NOW"] = "1800000000"
+        cfg.every = "change"
+        cfg.save()
+        cfg = cc.Config.load()
+        self.assertEqual(cfg.every, "change")
+        self.assertTrue(cc.send_due(cfg))
+        self.assertIn("every session start", cc.do_stats())
+
+    def test_send_every_defaults_to_day(self):
+        self.assertTrue(cc.send_due(cc.Config.load()))  # never sent: due
+        cfg = cc.Config.load()
+        cfg.every = "hourly"
+        cfg.save()
+        self.assertEqual(cc.Config.load().every, "day")
 
 
 SID = "0123abcd-0000-4000-8000-00000000beef"

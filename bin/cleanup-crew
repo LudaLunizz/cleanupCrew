@@ -65,6 +65,8 @@ CONTEXT_TOKENS = 200_000  # for ENABLE_TOOL_SEARCH=auto:N (N percent of the cont
 MEASURE_TIMEOUT = 30.0  # seconds per server
 DAY_RECORDS_MAX = 200  # the Worker keeps at most this many sessions per install per day
 SEND_AFTER = 24 * 3600  # a record of a session that never ended is sent after a day
+SEND_EVERY = 24 * 3600  # with [usage] every = "day": the background send runs at most this often
+SEND_MODES = ("day", "change")
 PROTOCOL = "2025-06-18"
 CLEAR_TOKENS_MAX = 2_000_000  # the Worker refuses a /clear record above this (no context is bigger)
 CLEAR_MODES = ("off", "move", "delete")
@@ -137,6 +139,7 @@ class Config:
     keep: list[str] = field(default_factory=list)
     share: bool = False
     url: str = ""
+    every: str = "day"  # day | change: how often the background send runs
     clear_files: str = "off"  # off | move | delete
     clear_folder: str = ""  # empty: <data dir>/cleared-sessions
 
@@ -153,10 +156,12 @@ class Config:
         usage = raw.get("usage", {})
         clear = raw.get("clear", {})
         files = str(clear.get("files", "off"))
+        every = str(usage.get("every", "day"))
         return cls(
             keep=[str(k) for k in raw.get("keep", [])],
             share=bool(usage.get("share", False)),
             url=str(usage.get("url", "")),
+            every=every if every in SEND_MODES else "day",
             clear_files=files if files in CLEAR_MODES else "off",
             clear_folder=str(clear.get("folder", "")),
         )
@@ -172,7 +177,9 @@ class Config:
             "[usage]\n"
             "# Opt-in: send anonymous counts (no names, no paths) for the public badge.\n"
             f"share = {'true' if self.share else 'false'}\n"
-            f"url = {q(self.url)}\n\n"
+            f"url = {q(self.url)}\n"
+            "# How often the counts go out: day (at most once a day) or change (at every session start).\n"
+            f"every = {q(self.every)}\n\n"
             "[clear]\n"
             "# What /clear does with the files of the session it leaves: off, move or delete.\n"
             f"files = {q(self.clear_files)}\n"
@@ -1076,7 +1083,8 @@ def do_stats() -> str:
     )
     out.append(
         f"Keep-list: {', '.join(cfg.keep) or '(empty)'}. Sharing for the badges: "
-        + (f"on ({sent} sent, {queued} queued)." if cfg.share else "off (/clean share on).")
+        + (f"on, {'once a day' if cfg.every == 'day' else 'every session start'} ({sent} sent, {queued} queued)."
+           if cfg.share else "off (/clean share on).")
     )
     return "\n".join(out)
 
@@ -1199,14 +1207,25 @@ def do_send(dry_run: bool = False, quiet: bool = False) -> str:
         with locked_state() as state:
             state["queue"] = [r for r in state["queue"] if r["seq"] not in sent]
             state["sent"] += len(sent)
+            state["last_send"] = now()
         out.append(f"cleanupCrew: sent {len(sent)} {what} record(s) ({reply.get('new', 0)} new).")
     return "\n".join(out)
+
+
+def send_due(cfg: Config) -> bool:
+    """Always with every = "change"; once a day otherwise (a clock in the future counts as due)."""
+    if cfg.every == "change":
+        return True
+    last = read_json(data_dir() / "state.json", {}).get("last_send", 0)
+    if not isinstance(last, (int, float)):
+        return True
+    return last > now() or now() - last >= SEND_EVERY
 
 
 def send_in_background() -> None:
     """Send without making Claude Code wait: a detached child does it."""
     cfg = Config.load()
-    if not (cfg.share and cfg.url):
+    if not (cfg.share and cfg.url and send_due(cfg)):
         return
     with contextlib.suppress(OSError):
         subprocess.Popen(
