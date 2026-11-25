@@ -168,7 +168,9 @@ of context cleared, to its own endpoint and badge (**context cleared**, next to 
 saved**). Records hold no server names, paths, session ids or logins. The Worker only accepts
 exactly those fields.
 Records are sent at the start of a later session, after their own session has ended, in a
-background process, so Claude Code never waits for it. `cleanup-crew send --dry-run` prints the
+background process, so Claude Code never waits for it. That send runs at most **once a day**; the
+records in between wait in `state.json` and go together. To send at every session start instead,
+set `every = "change"` under `[usage]` in `config.toml`. `/clean send` always sends at once. `cleanup-crew send --dry-run` prints the
 exact body.
 
 ## Development
