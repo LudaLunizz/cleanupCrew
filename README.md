@@ -1,5 +1,11 @@
 # cleanupCrew
 
+[![est. tokens saved](https://cleanup-crew-usage.ludalunizz.workers.dev/v1/badge/saved.svg)](#how-the-count-works)
+[![clean sessions](https://cleanup-crew-usage.ludalunizz.workers.dev/v1/badge/sessions.svg)](#how-the-count-works)
+[![context cleared](https://cleanup-crew-usage.ludalunizz.workers.dev/v1/badge/cleared.svg)](#clear)
+
+The badges add up the counts of everyone who switched sharing on (`/clean share on`, see [Sharing](#sharing-opt-in)).
+
 `/clean` for Claude Code. It removes the MCP servers you added yourself and counts the tokens
 that saves in every session afterwards. It also counts the context every `/clear` drops, and
 can move or delete the files of the session `/clear` leaves behind.
@@ -154,7 +160,7 @@ cleanup-crew clean --dry-run
 
 ## Sharing (opt-in)
 
-With `/clean share on` and a Worker address in `config.toml`, cleanupCrew sends one anonymous
+The public Worker is `https://cleanup-crew-usage.ludalunizz.workers.dev`; put it in `config.toml` (`[usage] url`) and run `/clean share on`. With sharing on and a Worker address in `config.toml`, cleanupCrew sends one anonymous
 record per counted session to the Worker in [`worker/`](worker/README.md). A record holds a random
 install id, the day, the cycle number, how many servers and tools were removed, and the token
 numbers. A `/clear` sends one record too: the install id, a log number, the day and the tokens
