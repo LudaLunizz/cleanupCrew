@@ -1,6 +1,7 @@
 # Usage receiver (Cloudflare Worker)
 
-The receiving end for cleanupCrew's **opt-in, anonymous** usage counts. The client only
+The receiving end for cleanupCrew's **opt-in, anonymous** usage counts (sessions after a
+`/clean`, and the context each `/clear` dropped). The client only
 sends here after the user said yes. No dependencies: plain JavaScript, a D1 database,
 nothing else.
 
@@ -46,12 +47,31 @@ many in `capped`. Resent records do not count toward the 200. The reply:
 {"ok": true, "received": 2, "new": 2, "capped": 0}
 ```
 
-`GET /v1/stats` returns public totals only: `installs` (distinct ids), `sessions` (rows),
-`cycles` (distinct id and cycle), `tokens_saved`, `full_tokens_saved` and `exact_sessions`.
+### /clear records
 
-`GET /v1/badge/saved.svg` ("est. tokens saved") and `GET /v1/badge/sessions.svg` ("clean
-sessions") draw two of these numbers as badge images. `GET /v1/badge/saved` and
-`GET /v1/badge/sessions` give them in the shields.io endpoint format
+`POST /v1/clears`, same limits, one record per `/clear`:
+
+```json
+{"schema": 1, "clears": [
+  {"v": 1, "id": "7d75b3c23f2e4970", "seq": 13, "day": "2026-11-25", "tokens": 85000}
+]}
+```
+
+- `id`, `seq`, `day`: as above (`seq` comes from the same local log, so it never repeats).
+- `tokens`: the context the conversation had when `/clear` dropped it (1 to 2,000,000): input,
+  cache-read, cache-write and output tokens of its last turn, from Claude Code's transcript.
+
+The same strict whitelist, the same (`id`, `seq`) rule and a separate cap of 200 clears per
+install per day apply. These rows go to their own table, `clears`.
+
+`GET /v1/stats` returns public totals only: `installs` (distinct ids over both tables), `sessions`
+(rows), `cycles` (distinct id and cycle), `tokens_saved`, `full_tokens_saved`, `exact_sessions`,
+`clears` and `context_cleared`.
+
+`GET /v1/badge/saved.svg` ("est. tokens saved"), `GET /v1/badge/sessions.svg` ("clean
+sessions") and `GET /v1/badge/cleared.svg` ("context cleared") draw three of these numbers as
+badge images. `GET /v1/badge/saved`, `GET /v1/badge/sessions` and `GET /v1/badge/cleared` give
+them in the shields.io endpoint format
 (`https://img.shields.io/endpoint?url=<worker>/v1/badge/saved`). Stats and badges are
 cached for 300 seconds. Anything else is 404.
 
