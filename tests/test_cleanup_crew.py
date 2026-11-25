@@ -351,7 +351,7 @@ class Usage(Base):
         self.hook("prompt", prompt="hi", session_id="s2")
         self.assertIn("nothing to send", cc.do_send(dry_run=True))  # sessions still open
         self.hook("session-end", session_id="s1", reason="exit")
-        body = json.loads(cc.do_send(dry_run=True))
+        body = json.loads(cc.do_send(dry_run=True))["/v1/usage"]
         self.assertEqual(len(body["sessions"]), 1)
         rec = body["sessions"][0]
         self.assertEqual(sorted(rec), sorted(["v", "id", "seq", "day", "cycle", "servers", "tools", "tokens",
@@ -403,6 +403,203 @@ class Usage(Base):
         self.assertEqual(len(got[-1]["sessions"]), 1)
         self.assertEqual(self.state()["queue"], [])
         self.assertEqual(self.state()["sent"], 1)
+
+
+SID = "0123abcd-0000-4000-8000-00000000beef"
+OTHER = "99999999-0000-4000-8000-000000000000"
+
+
+def turn(inp, cread, cwrite, out, sidechain=False, typ="assistant"):
+    return json.dumps({"type": typ, "isSidechain": sidechain, "message": {"usage": {
+        "input_tokens": inp, "cache_read_input_tokens": cread, "cache_creation_input_tokens": cwrite,
+        "output_tokens": out, "service_tier": "standard"}}})
+
+
+class Clear(Base):
+    """/clear: the context it drops is counted; the session files move only when switched on."""
+
+    def session(self, sid=SID, lines=None):
+        base = self.home / ".claude"
+        proj = base / "projects" / "-home-a"
+        files = {
+            f"projects/-home-a/{sid}.jsonl": "\n".join(lines if lines is not None else [
+                json.dumps({"type": "user", "message": {"content": "hi"}}),
+                turn(2, 60_000, 1_000, 500),
+                turn(1, 70_000, 2_000, 300, sidechain=True),  # a subagent: not the conversation
+                json.dumps({"type": "assistant", "message": {"usage": {}}}),  # an error turn: no counts
+                json.dumps({"type": "user", "message": {"content": "more"}}),
+            ]) + "\n",
+            f"projects/-home-a/{sid}/tool-results/t.txt": "x",
+            f"file-history/{sid}/f@v1": "x",
+            f"session-env/{sid}/e": "x",
+            f"todos/{sid}-agent-{sid}.json": "[]",
+            f"plans/a-plan-of-{sid}.md": "x",
+        }
+        for rel, text in files.items():
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_text(text)
+        (proj / "memory").mkdir(exist_ok=True)
+        (proj / "memory" / "MEMORY.md").write_text("keep")
+        (base / "plans" / "keep.md").write_text("keep")
+        return proj / f"{sid}.jsonl"
+
+    def test_context_size_is_the_last_main_turn(self):
+        t = self.session()
+        self.assertEqual(cc.context_size(t), 2 + 60_000 + 1_000 + 500)
+        self.assertEqual(cc.context_size(self.tmp / "missing.jsonl"), 0)
+        empty = self.session(OTHER, lines=[json.dumps({"type": "user", "message": {"content": "hi"}})])
+        self.assertEqual(cc.context_size(empty), 0)
+
+    def test_context_size_reads_from_the_end_across_blocks(self):
+        # a long transcript: the last turn straddles the 1 MB blocks the reader steps back by
+        pad = json.dumps({"type": "user", "message": {"content": "y" * 700_000}})
+        t = self.session(lines=[turn(1, 1, 1, 1), pad, pad, turn(10, 20, 30, 40), pad[:400_000] + "\"}}"])
+        self.assertEqual(cc.context_size(t), 100)
+
+    def test_clear_counts_the_context_once_and_leaves_files_by_default(self):
+        t = self.session()
+        self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(t))
+        self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(t))  # twice: once
+        st = self.state()
+        self.assertEqual((st["clears"]["count"], st["clears"]["tokens"]), (1, 61_502))
+        [rec] = st["queue"]
+        self.assertEqual((rec["kind"], rec["tokens"], rec["ended"]), ("clear", 61_502, True))
+        self.assertTrue(t.is_file())  # files = off: nothing moves
+        self.assertIn("1 time(s), 62k tokens of context cleared", cc.do_stats())
+        self.assertIn("Session files on /clear: off.", cc.do_stats())
+
+    def test_only_clear_counts(self):
+        t = self.session()
+        for reason in ("exit", "logout", "prompt_input_exit", "other", None):
+            self.hook("session-end", session_id=SID, reason=reason, transcript_path=str(t))
+        self.assertEqual(self.state()["clears"]["count"], 0)
+        # an odd session id is refused, so it can never point anywhere else
+        self.hook("session-end", session_id="../../x", reason="clear")
+        self.assertEqual(self.state()["clears"]["count"], 0)
+
+    def test_transcript_found_without_its_path(self):
+        self.session()
+        self.hook("session-end", session_id=SID, reason="clear")
+        self.assertEqual(self.state()["clears"]["tokens"], 61_502)
+
+    def test_session_files_are_only_that_sessions(self):
+        self.session()
+        self.session(OTHER)
+        got = sorted(str(p) for p in cc.session_files(self.home / ".claude", SID))
+        self.assertEqual(got, sorted([
+            f"projects/-home-a/{SID}.jsonl", f"projects/-home-a/{SID}", f"file-history/{SID}",
+            f"session-env/{SID}", f"todos/{SID}-agent-{SID}.json", f"plans/a-plan-of-{SID}.md",
+        ]))
+
+    def test_move_keeps_the_layout_and_leaves_the_rest(self):
+        self.session()
+        self.session(OTHER)
+        dest = self.tmp / "moved"
+        self.assertIn("cleared-sessions (when files = move; now off)", cc.handle_command(["folder"], "", ""))
+        self.assertIn("full path", cc.do_folder("relative/dir"))
+        cc.do_folder(str(dest))
+        self.assertIn(f"move to {dest}", cc.do_files("move"))
+        line = cc.sweep(SID, "move", dest)
+        self.assertIn("moved 6 items", line)
+        day = self.tmp / "moved" / f"2027-01-15_{SID}"  # CLEANUP_CREW_NOW = 1800000000
+        self.assertTrue((day / f"projects/-home-a/{SID}.jsonl").is_file())
+        self.assertTrue((day / f"projects/-home-a/{SID}/tool-results/t.txt").is_file())
+        self.assertTrue((day / f"file-history/{SID}/f@v1").is_file())
+        base = self.home / ".claude"
+        self.assertEqual(cc.session_files(base, SID), [])
+        self.assertEqual(len(cc.session_files(base, OTHER)), 6)
+        self.assertTrue((base / "projects/-home-a/memory/MEMORY.md").is_file())
+        self.assertTrue((base / "plans/keep.md").is_file())
+
+    def test_delete(self):
+        self.session()
+        self.assertIn("deleted 6 items", cc.sweep(SID, "delete", self.tmp / "unused"))
+        self.assertEqual(cc.session_files(self.home / ".claude", SID), [])
+        self.assertFalse((self.tmp / "unused").exists())
+        self.assertEqual(cc.sweep(SID, "off", self.tmp), "")
+        self.assertEqual(cc.sweep("not a session", "delete", self.tmp), "")
+
+    def test_clear_hook_moves_in_the_background_when_on(self):
+        t = self.session()
+        cc.do_folder(str(self.tmp / "moved"))
+        cc.do_files("move")
+        self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(t))
+        self.assertEqual(self.state()["clears"]["tokens"], 61_502)  # measured before the move
+        import time
+        for _ in range(100):
+            if not t.exists():
+                break
+            time.sleep(0.1)
+        self.assertFalse(t.exists())
+        self.assertTrue((self.tmp / "moved" / f"2027-01-15_{SID}" / f"projects/-home-a/{SID}.jsonl").is_file())
+        self.assertIn("/clear moved 6 items", (self.home / ".local/share/cleanup-crew/log.txt").read_text())
+
+    def test_config_round_trip_and_bad_mode(self):
+        cc.do_files("delete")
+        cc.do_folder("~/x")
+        cfg = cc.Config.load()
+        self.assertEqual((cfg.clear_files, cfg.clear_folder), ("delete", str(self.home / "x")))
+        self.assertIn("off|move|delete", cc.do_files("shred"))
+        (self.home / ".config/cleanup-crew/config.toml").write_text('[clear]\nfiles = "shred"\n')
+        self.assertEqual(cc.Config.load().clear_files, "off")
+        self.assertEqual(cc.Config.load().sweep_folder(), self.home / ".local/share/cleanup-crew/cleared-sessions")
+
+    def test_clear_records_go_to_their_own_endpoint(self):
+        t = self.session()
+        self.hook("prompt", prompt="/clean", session_id="s0")
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.hook("session-end", session_id="s1", reason="exit")
+        self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(t))
+        out = json.loads(cc.do_send(dry_run=True))
+        self.assertEqual(sorted(out), ["/v1/clears", "/v1/usage"])
+        body = out["/v1/clears"]
+        [rec] = body["clears"]
+        self.assertEqual(sorted(rec), ["day", "id", "seq", "tokens", "v"])
+        self.assertEqual(rec["tokens"], 61_502)
+        self.assertNotEqual(rec["seq"], out["/v1/usage"]["sessions"][0]["seq"])
+        node = shutil.which("node")
+        if not node or not (ROOT / "worker/src/validate.js").is_file():
+            self.skipTest("node or worker/ not found: worker validation not checked")
+        import datetime
+        rec["day"] = datetime.date.today().isoformat()
+        check = (
+            f"import {{ parseClears }} from '{ROOT / 'worker/src/validate.js'}';"
+            f"const r = parseClears({json.dumps(body)}); console.log(JSON.stringify(r.error || 'ok'));"
+        )
+        r = subprocess.run([node, "--input-type=module", "-e", check], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), '"ok"', r.stderr)
+
+    def test_send_posts_both_kinds(self):
+        got = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                got.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                body = json.dumps({"ok": True, "new": 1}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        cfg = cc.Config.load()
+        cfg.share, cfg.url = True, f"http://127.0.0.1:{srv.server_address[1]}/"
+        cfg.save()
+        self.hook("prompt", prompt="/clean", session_id="s0")
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.hook("session-end", session_id="s1")
+        self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(self.session()))
+        out = cc.do_send()
+        self.assertIn("sent 1 session record", out)
+        self.assertIn("sent 1 /clear record", out)
+        self.assertEqual([p for p, _ in got], ["/v1/usage", "/v1/clears"])
+        self.assertEqual(self.state()["queue"], [])
+        self.assertEqual(self.state()["sent"], 2)
 
 
 class Install(Base):

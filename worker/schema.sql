@@ -18,3 +18,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_id_day ON sessions (id, day);
 CREATE INDEX IF NOT EXISTS sessions_day ON sessions (day);
+
+-- One row per /clear: the context (tokens) the conversation had when /clear dropped it, from
+-- Claude Code's own counts in the transcript. Kept: install id, log number, day, tokens.
+CREATE TABLE IF NOT EXISTS clears (
+  id     TEXT NOT NULL,    -- random install id (16 hex), the same as in sessions
+  seq    INTEGER NOT NULL, -- the record's number in the user's local log
+  day    TEXT NOT NULL,    -- YYYY-MM-DD, day of the /clear
+  tokens INTEGER NOT NULL, -- context cleared: input + cache read + cache write + output of the last turn
+  PRIMARY KEY (id, seq)
+);
+CREATE INDEX IF NOT EXISTS clears_id_day ON clears (id, day);

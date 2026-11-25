@@ -1,26 +1,40 @@
 // cleanupCrew's opt-in, anonymous usage receiver (Cloudflare Worker + D1).
 //
 //   POST /v1/usage   body = {"schema": 1, "sessions": [...]}, one record per counted session
-//   GET  /v1/stats   public totals: installs, sessions, cycles, tokens saved
-//   GET  /v1/badge/saved.svg, /v1/badge/sessions.svg   the totals as badge images
-//   GET  /v1/badge/saved, /v1/badge/sessions   the same as shields.io endpoint JSON
+//   POST /v1/clears  body = {"schema": 1, "clears": [...]}, one record per /clear
+//   GET  /v1/stats   public totals: installs, sessions, cycles, tokens saved, clears, context cleared
+//   GET  /v1/badge/saved.svg, /v1/badge/sessions.svg, /v1/badge/cleared.svg   the totals as badge images
+//   GET  /v1/badge/saved, /v1/badge/sessions, /v1/badge/cleared   the same as shields.io endpoint JSON
 //
 // Nothing here reads, logs or stores an IP address, a header or a GitHub login. The
 // only data kept is what validate.js lets through: a random install id, a log number,
 // a day and counts.
 
-import { DAY_SESSIONS_MAX, MAX_BODY, parsePayload } from "./validate.js";
+import { DAY_CLEARS_MAX, DAY_SESSIONS_MAX, MAX_BODY, parseClears, parsePayload } from "./validate.js";
 
-const INSERT =
-  "INSERT OR IGNORE INTO sessions (id, seq, day, cycle, servers, tools, tokens, full_tokens, basis, exact) " +
-  "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+// What each POST stores: the table, its columns (in insert order), the parser and the day cap.
+// Table and column names are fixed here, never taken from a request.
+const KINDS = {
+  sessions: {
+    table: "sessions",
+    cols: ["id", "seq", "day", "cycle", "servers", "tools", "tokens", "full_tokens", "basis", "exact"],
+    parse: parsePayload,
+    dayMax: DAY_SESSIONS_MAX,
+  },
+  clears: { table: "clears", cols: ["id", "seq", "day", "tokens"], parse: parseClears, dayMax: DAY_CLEARS_MAX },
+};
+const insertSql = (k) =>
+  `INSERT OR IGNORE INTO ${k.table} (${k.cols.join(", ")}) VALUES (${k.cols.map((_, i) => `?${i + 1}`).join(", ")})`;
 const STATS =
   // TOTAL, not SUM: an integer SUM that overflows is an error, and the stats would fail for good
   "SELECT COUNT(DISTINCT id) AS installs, COUNT(*) AS sessions, COUNT(DISTINCT id || ':' || cycle) AS cycles, " +
   "TOTAL(tokens) AS tokens_saved, TOTAL(full_tokens) AS full_tokens_saved, TOTAL(exact) AS exact_sessions FROM sessions";
+const CLEAR_STATS = "SELECT COUNT(*) AS clears, TOTAL(tokens) AS context_cleared FROM clears";
+const INSTALLS = "SELECT COUNT(*) AS installs FROM (SELECT id FROM sessions UNION SELECT id FROM clears)";
 const BADGES = {
   saved: { label: "est. tokens saved", key: "tokens_saved", color: "brightgreen", hex: "#4c1" },
   sessions: { label: "clean sessions", key: "sessions", color: "blue", hex: "#007ec6" },
+  cleared: { label: "context cleared", key: "context_cleared", color: "blueviolet", hex: "#8a2be2" },
 };
 
 // Rough Verdana 11px widths; textLength makes the text fit its box exactly either way.
@@ -101,7 +115,7 @@ async function readLimited(request, limit) {
   return new TextDecoder().decode(all);
 }
 
-async function receive(request, env) {
+async function receive(request, env, kind) {
   if (!(request.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) {
     return json({ ok: false, error: "send application/json" }, 415);
   }
@@ -113,7 +127,7 @@ async function receive(request, env) {
   } catch {
     return json({ ok: false, error: "not JSON" }, 400);
   }
-  const { rows, error } = parsePayload(body);
+  const { rows, error } = kind.parse(body);
   if (error) return json({ ok: false, error }, 400);
 
   // Per install: which of these seqs are stored already, and how many sessions each day has.
@@ -129,20 +143,21 @@ async function receive(request, env) {
   for (const [id, list] of byId) {
     const seqs = list.map((r) => r.seq);
     const days = list.map((r) => r.day).sort();
-    const stored = await env.DB.prepare("SELECT seq FROM sessions WHERE id = ?1 AND seq BETWEEN ?2 AND ?3")
+    const stored = await env.DB.prepare(`SELECT seq FROM ${kind.table} WHERE id = ?1 AND seq BETWEEN ?2 AND ?3`)
       .bind(id, Math.min(...seqs), Math.max(...seqs)).all();
     known.set(id, new Set((stored.results ?? []).map((x) => x.seq)));
     const counts = await env.DB.prepare(
-      "SELECT day, COUNT(*) AS n FROM sessions WHERE id = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY day",
+      `SELECT day, COUNT(*) AS n FROM ${kind.table} WHERE id = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY day`,
     ).bind(id, days[0], days[days.length - 1]).all();
     const have = new Map((counts.results ?? []).map((x) => [x.day, x.n]));
-    for (const d of new Set(days)) room.set(`${id}|${d}`, Math.max(DAY_SESSIONS_MAX - (have.get(d) ?? 0), 0));
+    for (const d of new Set(days)) room.set(`${id}|${d}`, Math.max(kind.dayMax - (have.get(d) ?? 0), 0));
   }
 
-  // One install adds at most DAY_SESSIONS_MAX sessions a day: anyone can post, so this keeps a
+  // One install adds at most kind.dayMax records a day: anyone can post, so this keeps a
   // forged id from adding without limit. Records over the limit are dropped, not refused: a
   // real user who sends a long queue never gets an error for it.
   const statements = [];
+  const insert = insertSql(kind);
   let capped = 0;
   for (const r of rows) {
     const seen = known.get(r.id);
@@ -154,9 +169,7 @@ async function receive(request, env) {
     }
     room.set(key, room.get(key) - 1);
     seen.add(r.seq);
-    statements.push(
-      env.DB.prepare(INSERT).bind(r.id, r.seq, r.day, r.cycle, r.servers, r.tools, r.tokens, r.full_tokens, r.basis, r.exact),
-    );
+    statements.push(env.DB.prepare(insert).bind(...kind.cols.map((c) => r[c])));
   }
   let added = 0;
   for (let i = 0; i < statements.length; i += CHUNK) {
@@ -168,13 +181,17 @@ async function receive(request, env) {
 
 async function totals(env) {
   const row = await env.DB.prepare(STATS).first();
+  const cl = await env.DB.prepare(CLEAR_STATS).first();
+  const all = await env.DB.prepare(INSTALLS).first();
   return {
-    installs: row.installs,
+    installs: all.installs,
     sessions: row.sessions,
     cycles: row.cycles,
     tokens_saved: Math.round(row.tokens_saved),
     full_tokens_saved: Math.round(row.full_tokens_saved),
     exact_sessions: Math.round(row.exact_sessions),
+    clears: cl.clears,
+    context_cleared: Math.round(cl.context_cleared),
   };
 }
 
@@ -212,14 +229,14 @@ async function badgeImage(env, which) {
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
-    if (pathname === "/v1/usage") {
+    if (pathname === "/v1/usage" || pathname === "/v1/clears") {
       if (request.method !== "POST") return json({ ok: false, error: "POST only" }, 405, { allow: "POST" });
       // Rate limit (see wrangler.toml). The IP is only the key of the limiter; it is never stored here.
       if (env.RATE) {
         const { success } = await env.RATE.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
         if (!success) return json({ ok: false, error: "slow down" }, 429, { "retry-after": "60" });
       }
-      return receive(request, env);
+      return receive(request, env, pathname === "/v1/usage" ? KINDS.sessions : KINDS.clears);
     }
     if (pathname === "/v1/stats") {
       if (request.method !== "GET") return json({ ok: false, error: "GET only" }, 405, { allow: "GET" });

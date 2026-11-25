@@ -12,6 +12,8 @@ export const VERSION = 1; // record version (`v`)
 export const MAX_SESSIONS = 200; // records per request
 export const MAX_BODY = 262144; // bytes per request
 export const DAY_SESSIONS_MAX = 200; // sessions one install may add per day
+export const DAY_CLEARS_MAX = 200; // /clear records one install may add per day
+export const CLEAR_TOKENS_MAX = 2_000_000; // context of one conversation: no context window is bigger
 
 const KEYS = ["basis", "cycle", "day", "exact", "full_tokens", "id", "seq", "servers", "tokens", "tools", "v"];
 const SEQ_MAX = 1_000_000_000;
@@ -55,6 +57,36 @@ export function recordError(rec, now = Date.now()) {
   if (!BASES.includes(rec.basis)) return "bad basis";
   if (rec.exact !== 0 && rec.exact !== 1) return "bad exact";
   return null;
+}
+
+// One /clear record = the context one conversation had when /clear dropped it.
+const CLEAR_KEYS = ["day", "id", "seq", "tokens", "v"];
+
+/** One /clear record -> error text, or null when it is fine. */
+export function clearError(rec, now = Date.now()) {
+  if (!isObject(rec) || !sameKeys(rec, CLEAR_KEYS)) return "unexpected fields";
+  if (rec.v !== VERSION) return "unsupported record version";
+  if (typeof rec.id !== "string" || !/^[0-9a-f]{16}$/.test(rec.id)) return "bad id";
+  if (!isInt(rec.seq, 1, SEQ_MAX)) return "bad seq";
+  if (!validDay(rec.day, now)) return "bad day";
+  if (!isInt(rec.tokens, 1, CLEAR_TOKENS_MAX)) return "bad tokens";
+  return null;
+}
+
+/** The /v1/clears request body (parsed JSON) -> {rows} or {error}. */
+export function parseClears(body, now = Date.now()) {
+  if (!isObject(body) || !sameKeys(body, ["clears", "schema"])) return { error: "unexpected fields" };
+  if (body.schema !== SCHEMA) return { error: "unsupported schema" };
+  if (!Array.isArray(body.clears) || body.clears.length === 0) return { error: "no records" };
+  if (body.clears.length > MAX_SESSIONS) return { error: `more than ${MAX_SESSIONS} records` };
+  const rows = [];
+  for (const [i, rec] of body.clears.entries()) {
+    const err = clearError(rec, now);
+    if (err) return { error: `record ${i}: ${err}` };
+    if (rec.id !== body.clears[0].id) return { error: "one install id per request" };
+    rows.push({ id: rec.id, seq: rec.seq, day: rec.day, tokens: rec.tokens });
+  }
+  return { rows };
 }
 
 /** The request body (parsed JSON) -> {rows} or {error}. */

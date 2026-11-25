@@ -1,7 +1,8 @@
 # cleanupCrew
 
 `/clean` for Claude Code. It removes the MCP servers you added yourself and counts the tokens
-that saves in every session afterwards.
+that saves in every session afterwards. It also counts the context every `/clear` drops, and
+can move or delete the files of the session `/clear` leaves behind.
 
 Every MCP server you set up puts its tools into every Claude Code session, also when you don't use
 them. After a session that needed a few servers, `/clean` takes them all out again in one step and
@@ -39,7 +40,9 @@ Code works: a running process keeps the servers it started with.
 | `/clean restore` | Put back everything the last `/clean` removed (`/clean restore NAME` for one) |
 | `/clean keep NAME` | Never remove this server (`/clean keep` shows the list) |
 | `/clean unkeep NAME` | Take it off the keep-list |
-| `/clean share on\|off` | Opt-in anonymous counts for the public badge |
+| `/clean files off\|move\|delete` | What `/clear` does with the files of the session it leaves (default `off`) |
+| `/clean folder PATH` | Where `files move` puts them |
+| `/clean share on\|off` | Opt-in anonymous counts for the public badges |
 
 The same commands work in a terminal: `cleanup-crew stats`, `cleanup-crew clean --dry-run`, and so on.
 
@@ -82,6 +85,35 @@ in a session, mostly from the prompt cache. So the real saving is larger than th
 A server that cannot be measured counts as 0, and the report says why. For example, a remote
 server that needs a login.
 
+## /clear
+
+`/clear` starts a new conversation, so the next prompt no longer sends the old one along. At
+every `/clear`, cleanupCrew reads how big that context was: the input, cache-read, cache-write
+and output tokens of the conversation's last turn, as Claude Code logged them in the transcript.
+Subagent turns are left out. These are Claude Code's own counts, not an estimate.
+`/clean stats` shows how many times you cleared and how many tokens of context that dropped.
+
+That number is called **context cleared**, not "saved": how many more turns the old
+conversation would have had is unknown, and each of them would have sent it again.
+
+### The files of the session you leave
+
+Claude Code keeps every session on disk: the transcript `projects/<folder>/<id>.jsonl`, its tool
+results and subagents in `projects/<folder>/<id>/`, and `file-history/<id>`, `session-env/<id>`,
+`tasks/<id>`, `todos/<id>*`, `debug/<id>*` and `plans/*<id>*`. With `/clean files move` they go to
+one folder per session, `<folder>/<date>_<id>/`, with the same layout as under `~/.claude`, so a
+session can be put back by copying it back. With `/clean files delete` they are removed. The
+default is `off`: nothing moves until you switch it on. Memory files and other sessions are
+never touched.
+
+A moved or deleted session no longer shows in `/resume`. This saves disk space and keeps
+`/resume` short; it does not save tokens, because old sessions never load into a new one.
+
+The move runs in a separate process a moment after the `/clear`, so a slow or unplugged drive
+never holds up Claude Code. What it did is in `log.txt`. Only a real `/clear` triggers it, not
+quitting or `/exit`. Front ends that start a new `claude` process for their own `/clear` (such as
+noname, which has the same option built in) do not trigger it either.
+
 ## Install
 
 Needs Python 3.11+ (standard library only), Claude Code, Linux or macOS.
@@ -94,7 +126,7 @@ cd cleanupCrew
 
 `install` copies the program to `~/.local/bin/cleanup-crew`. It writes the `/clean` command to
 `~/.claude/commands/clean.md` and adds four hooks to `~/.claude/settings.json`: UserPromptSubmit,
-SessionStart, SessionEnd, and PostToolUse for `mcp__*` tools. Your own hooks stay as they are.
+SessionStart, SessionEnd (which also handles `/clear`), and PostToolUse for `mcp__*` tools. Your own hooks stay as they are.
 Before the change, `settings.json` is backed up as `settings.json.bak-cleanup-crew`. Restart
 Claude Code afterwards.
 
@@ -111,10 +143,11 @@ cleanup-crew clean --dry-run
 
 | Path | What |
 |---|---|
-| `~/.config/cleanup-crew/config.toml` | keep-list, sharing on/off, badge address |
+| `~/.config/cleanup-crew/config.toml` | keep-list, sharing on/off, badge address, `/clear` files and folder |
 | `~/.local/share/cleanup-crew/state.json` | the current cycle, earlier cycles, records waiting to be sent |
 | `~/.local/share/cleanup-crew/removed/<time>/` | every definition `/clean` removed (what `restore` uses) |
-| `~/.local/share/cleanup-crew/usage.jsonl` | one line per counted session |
+| `~/.local/share/cleanup-crew/usage.jsonl` | one line per counted session and per `/clear` |
+| `~/.local/share/cleanup-crew/cleared-sessions/` | where `/clean files move` puts sessions, unless you set a folder |
 | `~/.local/share/cleanup-crew/log.txt` | what was removed, restored, and why a cycle ended |
 
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `CLAUDE_CONFIG_DIR` are respected.
@@ -124,7 +157,10 @@ cleanup-crew clean --dry-run
 With `/clean share on` and a Worker address in `config.toml`, cleanupCrew sends one anonymous
 record per counted session to the Worker in [`worker/`](worker/README.md). A record holds a random
 install id, the day, the cycle number, how many servers and tools were removed, and the token
-numbers. It holds no server names, paths or logins. The Worker only accepts exactly those fields.
+numbers. A `/clear` sends one record too: the install id, a log number, the day and the tokens
+of context cleared, to its own endpoint and badge (**context cleared**, next to **est. tokens
+saved**). Records hold no server names, paths, session ids or logins. The Worker only accepts
+exactly those fields.
 Records are sent at the start of a later session, after their own session has ended, in a
 background process, so Claude Code never waits for it. `cleanup-crew send --dry-run` prints the
 exact body.

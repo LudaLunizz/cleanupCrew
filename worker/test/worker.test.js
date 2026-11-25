@@ -5,7 +5,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import worker, { badgeSvg, short } from "../src/index.js";
-import { DAY_SESSIONS_MAX, MAX_SESSIONS, parsePayload, recordError } from "../src/validate.js";
+import {
+  CLEAR_TOKENS_MAX, DAY_CLEARS_MAX, DAY_SESSIONS_MAX, MAX_SESSIONS, clearError, parseClears, parsePayload, recordError,
+} from "../src/validate.js";
 
 const NOW = Date.UTC(2026, 10, 25, 12);
 const TODAY = new Date().toISOString().slice(0, 10); // for posts through the Worker (real clock)
@@ -72,6 +74,21 @@ const post = (b, env, headers = {}) =>
     }),
     env,
   );
+/** A /v1/clears body; records without their own seq are numbered 1, 2, 3 ... */
+const clears = (...recs) => ({
+  schema: 1,
+  clears: (recs.length ? recs : [{}]).map((r, i) => ({ v: 1, id: ID, day: TODAY, tokens: 85_000, ...r, seq: r.seq ?? i + 1 })),
+});
+const postClears = (b, env, headers = {}) =>
+  worker.fetch(
+    new Request("https://x.test/v1/clears", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: typeof b === "string" ? b : JSON.stringify(b),
+    }),
+    env,
+  );
+const countClears = (env) => env.DB.db.prepare("SELECT COUNT(*) AS n FROM clears").get().n;
 const get = (path, env) => worker.fetch(new Request("https://x.test" + path), env);
 
 test("a good record is accepted", () => {
@@ -217,6 +234,7 @@ test("stats are totals only", async () => {
   let res = await get("/v1/stats", env);
   assert.deepEqual(await res.json(), {
     installs: 0, sessions: 0, cycles: 0, tokens_saved: 0, full_tokens_saved: 0, exact_sessions: 0,
+    clears: 0, context_cleared: 0,
   });
   const other = "0123456789abcdef";
   await post(body(
@@ -228,13 +246,19 @@ test("stats are totals only", async () => {
   res = await get("/v1/stats", env);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+  // a third install that only ever sent /clear records still counts as an install
+  await postClears(clears({ tokens: 100_000 }, { tokens: 50_000 }), env);
+  await postClears(clears({ id: "fedcba9876543210", tokens: 1 }), env);
+  res = await get("/v1/stats", env);
   assert.deepEqual(await res.json(), {
-    installs: 2,
+    installs: 3,
     sessions: 4,
     cycles: 3, // (ID, 1), (ID, 2), (other, 1)
     tokens_saved: 2800,
     full_tokens_saved: 22500,
     exact_sessions: 2,
+    clears: 3,
+    context_cleared: 150_001,
   });
   assert.equal((await worker.fetch(new Request("https://x.test/v1/stats", { method: "POST" }), env)).status, 405);
 });
@@ -281,6 +305,80 @@ test("badges: SVG images drawn by the Worker itself", async () => {
   assert.match(badgeSvg("a<b", "&", "#fff"), /<title>a&lt;b: &amp;<\/title>/);
 });
 
+test("a good /clear record is accepted; anything else is refused", () => {
+  const good = { v: 1, id: ID, seq: 1, day: "2026-11-25", tokens: 85_000 };
+  assert.equal(clearError(good, NOW), null);
+  for (const [over, err] of [
+    [{ v: 2 }, "unsupported record version"],
+    [{ id: "ABC" }, "bad id"],
+    [{ seq: 0 }, "bad seq"],
+    [{ day: "2025-12-31" }, "bad day"],
+    [{ tokens: 0 }, "bad tokens"],
+    [{ tokens: CLEAR_TOKENS_MAX + 1 }, "bad tokens"],
+    [{ tokens: 1.5 }, "bad tokens"],
+    [{ tokens: "85000" }, "bad tokens"],
+    [{ path: "/home/x" }, "unexpected fields"],
+  ]) {
+    assert.equal(clearError({ ...good, ...over }, NOW), err, JSON.stringify(over));
+  }
+  const { tokens, ...noTokens } = good;
+  assert.equal(clearError(noTokens, NOW), "unexpected fields");
+  // a session record is not a /clear record, and the other way round
+  assert.equal(clearError(record(), NOW), "unexpected fields");
+  assert.equal(recordError(good, NOW), "unexpected fields");
+  assert.equal(parseClears({ schema: 1, clears: [] }).error, "no records");
+  assert.equal(parseClears({ schema: 1, sessions: [good] }).error, "unexpected fields");
+  assert.equal(parseClears({ schema: 1, clears: [good, { ...good, id: "0123456789abcdef", seq: 2 }] }, NOW).error,
+    "one install id per request");
+  assert.equal(parseClears({ schema: 1, clears: Array(MAX_SESSIONS + 1).fill(good) }, NOW).error,
+    `more than ${MAX_SESSIONS} records`);
+});
+
+test("POST /v1/clears stores, resends once, and caps a day", async () => {
+  const env = { DB: fakeD1() };
+  let res = await postClears(clears({}, { tokens: 120_000 }), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2, capped: 0 });
+  assert.equal(countClears(env), 2);
+  assert.equal(count(env), 0); // nothing lands in sessions
+  res = await postClears(clears({}, { tokens: 1 }), env); // resend: stored once, first numbers stay
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 0, capped: 0 });
+  assert.equal(env.DB.db.prepare("SELECT tokens FROM clears WHERE seq = 2").get().tokens, 120_000);
+  // a bad record stores nothing
+  res = await postClears(clears({ seq: 10 }, { seq: 11, tokens: -1 }), env);
+  assert.equal(res.status, 400);
+  assert.equal(countClears(env), 2);
+  // a session body on the clears endpoint is refused, and the other way round
+  assert.equal((await postClears(body(), env)).status, 400);
+  assert.equal((await post(clears(), env)).status, 400);
+  // the day cap
+  const many = Array.from({ length: 200 }, (_, i) => ({ seq: 100 + i }));
+  res = await postClears(clears(...many), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 200, new: DAY_CLEARS_MAX - 2, capped: 2 });
+  assert.equal(countClears(env), DAY_CLEARS_MAX);
+  // method, content type, rate limit
+  assert.equal((await get("/v1/clears", env)).status, 405);
+  assert.equal((await postClears(clears(), env, { "content-type": "text/plain" })).status, 415);
+  const limited = { DB: fakeD1(), RATE: { limit: async () => ({ success: false }) } };
+  assert.equal((await postClears(clears(), limited)).status, 429);
+  assert.equal(countClears(limited), 0);
+});
+
+test("badge: context cleared", async () => {
+  const env = { DB: fakeD1() };
+  await postClears(clears({ tokens: 1_500_000 }, { tokens: 900_000 }), env);
+  let res = await get("/v1/badge/cleared", env);
+  assert.deepEqual(await res.json(), {
+    schemaVersion: 1, label: "context cleared", message: "2.4M", color: "blueviolet", cacheSeconds: 300,
+  });
+  res = await get("/v1/badge/cleared.svg", env);
+  assert.equal(res.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  const svg = await res.text();
+  assert.match(svg, /<title>context cleared: 2.4M<\/title>/);
+  assert.match(svg, /fill="#8a2be2"/);
+  // the other badges do not count clears
+  assert.equal((await (await get("/v1/badge/saved", env)).json()).message, "0");
+});
+
 test("short numbers for badges", () => {
   assert.deepEqual([0, 999, 1000, 1234, 99_960, 123_456, 2_712_345, 3e9].map(short),
     ["0", "999", "1k", "1.2k", "100k", "123k", "2.7M", "3B"]);
@@ -292,7 +390,7 @@ test("short numbers for badges", () => {
 test("nothing else is served", async () => {
   const env = { DB: fakeD1() };
   assert.equal((await get("/", env)).status, 200);
-  for (const p of ["/admin", "/v1", "/v1/usage/x", "/v2/usage", "/v1/stats/"]) {
+  for (const p of ["/admin", "/v1", "/v1/usage/x", "/v2/usage", "/v1/stats/", "/v1/clears/x"]) {
     const res = await get(p, env);
     assert.equal(res.status, 404, p);
     assert.deepEqual(await res.json(), { ok: false, error: "not found" });

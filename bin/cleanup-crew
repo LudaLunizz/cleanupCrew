@@ -12,16 +12,23 @@ is used without them counts as saved. The count (a "cycle") ends when MCP comes 
 removed or new server is configured again, or a session calls an MCP tool that is not on the
 keep-list. The next /clean starts a new cycle from 0.
 
+At every /clear it also reads how much context the conversation had (Claude Code's own token
+counts in the transcript): that is what /clear drops. If you switch it on, it then moves or
+deletes the files of the session /clear left (off by default).
+
 Commands (also as /clean <command> inside Claude Code, where they cost 0 tokens):
   clean [--dry-run]       remove the servers, start a new cycle
   stats                   the current cycle and the totals
   restore [NAME|all]      put the servers of the last /clean back (all, or one by name)
   keep [NAME...]          show the keep-list, or add names to it
   unkeep NAME...          take names off the keep-list
-  share on|off            opt-in anonymous usage counts for the public badge
+  files [off|move|delete] what /clear does with the files of the session it leaves
+  folder [PATH]           where `files move` puts them
+  share on|off            opt-in anonymous usage counts for the public badges
   send [--dry-run]        send the queued usage counts now
   install | uninstall     set up / remove the /clean command and the hooks
   hook EVENT              hook entry point (prompt, session-start, session-end, tool-use)
+  sweep SESSION_ID        move or delete one session's files now (what /clear runs)
 
 Python 3.11+, standard library only. Linux and macOS.
 """
@@ -49,7 +56,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # Characters per token for tool definitions (JSON with English descriptions) and tool names.
 # An estimate: Claude's tokenizer is not public. README "How the count works" explains it.
@@ -59,6 +66,9 @@ MEASURE_TIMEOUT = 30.0  # seconds per server
 DAY_RECORDS_MAX = 200  # the Worker keeps at most this many sessions per install per day
 SEND_AFTER = 24 * 3600  # a record of a session that never ended is sent after a day
 PROTOCOL = "2025-06-18"
+CLEAR_TOKENS_MAX = 2_000_000  # the Worker refuses a /clear record above this (no context is bigger)
+CLEAR_MODES = ("off", "move", "delete")
+SWEEP_DELAY = 2.0  # seconds the background sweep waits, so Claude Code has let go of the files
 
 
 # ---------------------------------------------------------------------------------- paths
@@ -127,6 +137,8 @@ class Config:
     keep: list[str] = field(default_factory=list)
     share: bool = False
     url: str = ""
+    clear_files: str = "off"  # off | move | delete
+    clear_folder: str = ""  # empty: <data dir>/cleared-sessions
 
     @staticmethod
     def path() -> Path:
@@ -139,11 +151,18 @@ class Config:
         except FileNotFoundError:
             return cls()
         usage = raw.get("usage", {})
+        clear = raw.get("clear", {})
+        files = str(clear.get("files", "off"))
         return cls(
             keep=[str(k) for k in raw.get("keep", [])],
             share=bool(usage.get("share", False)),
             url=str(usage.get("url", "")),
+            clear_files=files if files in CLEAR_MODES else "off",
+            clear_folder=str(clear.get("folder", "")),
         )
+
+    def sweep_folder(self) -> Path:
+        return Path(self.clear_folder).expanduser() if self.clear_folder else data_dir() / "cleared-sessions"
 
     def save(self) -> None:
         q = lambda s: json.dumps(s, ensure_ascii=False)  # noqa: E731 - a TOML basic string is a JSON string
@@ -153,7 +172,12 @@ class Config:
             "[usage]\n"
             "# Opt-in: send anonymous counts (no names, no paths) for the public badge.\n"
             f"share = {'true' if self.share else 'false'}\n"
-            f"url = {q(self.url)}\n"
+            f"url = {q(self.url)}\n\n"
+            "[clear]\n"
+            "# What /clear does with the files of the session it leaves: off, move or delete.\n"
+            f"files = {q(self.clear_files)}\n"
+            "# Where `move` puts them (empty: ~/.local/share/cleanup-crew/cleared-sessions).\n"
+            f"folder = {q(self.clear_folder)}\n"
         )
         p = self.path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +201,7 @@ def locked_state():
         state.setdefault("queue", [])
         state.setdefault("seq", 0)
         state.setdefault("sent", 0)
+        state.setdefault("clears", {"count": 0, "tokens": 0, "recent": []})
         yield state
         write_json(d / "state.json", state)
 
@@ -761,6 +786,174 @@ def uncount_session(state: dict, session_id: str) -> None:
         f.write(json.dumps({"revoked_session_of_cycle": c["n"], "tokens": -c["per_session"]}) + "\n")
 
 
+# --------------------------------------------------------------------------------- /clear
+
+
+def valid_sid(sid: str) -> bool:
+    """A session id as Claude Code writes it. Anything else is refused, so an odd id can never
+    point outside the session's own files."""
+    return len(sid) >= 8 and all(c in "0123456789abcdefABCDEF-" for c in sid)
+
+
+def transcript_of(sid: str) -> Path | None:
+    for p in (claude_dir() / "projects").glob(f"*/{sid}.jsonl"):
+        return p
+    return None
+
+
+def _usage_size(line: bytes) -> int | None:
+    """Context size after one main-thread turn (None if the line is not one)."""
+    try:
+        d = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(d, dict) or d.get("type") != "assistant" or d.get("isSidechain"):
+        return None
+    u = (d.get("message") or {}).get("usage") or {}
+    n = 0
+    for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
+        v = u.get(k)
+        n += v if isinstance(v, int) and v > 0 else 0
+    return n or None  # a turn without counts (an error message) says nothing
+
+
+def context_size(transcript: Path) -> int:
+    """The context a conversation had at its end: input + cache read + cache write + output of
+    its last main-thread turn, as Claude Code logged them. Read from the end of the file, so a
+    long transcript costs no more than a short one. 0 when there was no turn."""
+    try:
+        f = open(transcript, "rb")
+    except OSError:
+        return 0
+    with f:
+        f.seek(0, os.SEEK_END)
+        pos, rest = f.tell(), b""
+        while pos > 0:
+            step = min(1 << 20, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + rest
+            lines = buf.split(b"\n")
+            rest = lines[0] if pos > 0 else b""
+            for line in reversed(lines[1:] if pos > 0 else lines):
+                n = _usage_size(line) if line.strip() else None
+                if n:
+                    return n
+    return 0
+
+
+def record_clear(state: dict, sid: str, size: int) -> bool:
+    """Count one /clear that dropped `size` tokens of context. Once per session."""
+    c = state["clears"]
+    if size <= 0 or sid in c["recent"]:
+        return False
+    size = min(size, CLEAR_TOKENS_MAX)
+    c["count"] += 1
+    c["tokens"] += size
+    c["recent"] = (c["recent"] + [sid])[-50:]
+    state["seq"] += 1
+    rec = {"kind": "clear", "seq": state["seq"], "sid": sid, "day": dt.date.fromtimestamp(now()).isoformat(),
+           "at": now(), "ended": True, "tokens": size}
+    state["queue"].append(rec)
+    with open(data_dir() / "usage.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"clear": True, "seq": rec["seq"], "day": rec["day"], "tokens": size}) + "\n")
+    return True
+
+
+def session_files(base: Path, sid: str) -> list[Path]:
+    """Every file and folder of session `sid` under `base`, relative to `base` (as noname's
+    src/sweep.rs finds them)."""
+    out: list[Path] = []
+    projects = base / "projects"
+    if projects.is_dir():
+        for d in sorted(projects.iterdir()):
+            for n in (f"{sid}.jsonl", sid):
+                if (d / n).exists():
+                    out.append(Path("projects") / d.name / n)
+    for d in ("file-history", "session-env", "tasks"):
+        if (base / d / sid).exists():
+            out.append(Path(d) / sid)
+    for d, starts in (("todos", True), ("debug", True), ("plans", False)):
+        if (base / d).is_dir():
+            for e in sorted((base / d).iterdir()):
+                if (starts and e.name.startswith(sid)) or (not starts and sid in e.name):
+                    out.append(Path(d) / e.name)
+    return out
+
+
+def _rm(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p)
+    else:
+        p.unlink()
+
+
+def _mv(src: Path, dst: Path) -> None:
+    """A rename on one drive, else copy and delete (links are not followed)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(src, dst)
+        return
+    except OSError:
+        pass
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+    elif not src.is_symlink():
+        shutil.copy2(src, dst)
+    _rm(src)
+
+
+def sweep(sid: str, mode: str, folder: Path, base: Path | None = None) -> str:
+    """Move or delete the files of session `sid`. Returns one line for the log."""
+    if mode not in ("move", "delete") or not valid_sid(sid):
+        return ""
+    base = base or claude_dir()
+    items = session_files(base, sid)
+    if not items:
+        return f"/clear {sid[:8]}: no session files"
+    dest = folder / f"{dt.date.fromtimestamp(now()).isoformat()}_{sid}" if mode == "move" else None
+    bad = 0
+    for rel in items:
+        try:
+            _mv(base / rel, dest / rel) if dest else _rm(base / rel)
+        except OSError:
+            bad += 1
+    what = f"moved {len(items) - bad} items of {sid[:8]} to {dest}" if dest else f"deleted {len(items) - bad} items of {sid[:8]}"
+    return f"/clear {what}" + (f", {bad} failed and left in place" if bad else "")
+
+
+def sweep_in_background(sid: str) -> None:
+    """The move can be slow (another drive): a detached child does it, Claude Code goes on."""
+    with contextlib.suppress(OSError):
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "sweep", sid, "--wait"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def do_files(arg: str) -> str:
+    cfg = Config.load()
+    if arg in CLEAR_MODES:
+        cfg.clear_files = arg
+        cfg.save()
+    elif arg:
+        return "cleanupCrew: /clean files off|move|delete"
+    where = f" to {cfg.sweep_folder()}" if cfg.clear_files == "move" else ""
+    return f"cleanupCrew: /clear session files: {cfg.clear_files}{where}."
+
+
+def do_folder(arg: str) -> str:
+    cfg = Config.load()
+    if arg:
+        p = Path(arg).expanduser()
+        if not p.is_absolute():
+            return "cleanupCrew: give a full path (or ~/...)."
+        cfg.clear_folder = str(p)
+        cfg.save()
+    return f"cleanupCrew: /clear moves session files to {cfg.sweep_folder()} (when files = move; now {cfg.clear_files})."
+
+
 # --------------------------------------------------------------------------------- /clean
 
 
@@ -866,6 +1059,7 @@ def do_stats() -> str:
         hist = state["history"]
         queued = len(state["queue"])
         sent = state["sent"]
+        clears = dict(state["clears"])
     out = ["cleanupCrew"]
     out.append(status_line(c) if c else "No cycle running: the next /clean starts one.")
     done_saved = sum(h["saved"] for h in hist)
@@ -876,7 +1070,12 @@ def do_stats() -> str:
     for h in hist[-5:]:
         out.append(f"  cycle {h['n']}: {h['sessions']} session(s), ~{fmt(h['saved'])} tokens, ended: {h['end_reason']}")
     out.append(
-        f"Keep-list: {', '.join(cfg.keep) or '(empty)'}. Sharing for the badge: "
+        f"/clear: {clears['count']} time(s), {fmt(clears['tokens'])} tokens of context cleared. "
+        f"Session files on /clear: {cfg.clear_files}"
+        + (f" (to {cfg.sweep_folder()})." if cfg.clear_files == "move" else ".")
+    )
+    out.append(
+        f"Keep-list: {', '.join(cfg.keep) or '(empty)'}. Sharing for the badges: "
         + (f"on ({sent} sent, {queued} queued)." if cfg.share else "off (/clean share on).")
     )
     return "\n".join(out)
@@ -956,34 +1155,52 @@ def payload(records: list[dict]) -> dict:
     return {"schema": 1, "sessions": [{"v": 1, "id": iid, **{k: r[k] for k in keys}} for r in records]}
 
 
+def clears_payload(records: list[dict]) -> dict:
+    iid = install_id()
+    return {"schema": 1, "clears": [{"v": 1, "id": iid, **{k: r[k] for k in ("seq", "day", "tokens")}}
+                                    for r in records]}
+
+
+def _post(url: str, body: dict) -> dict:
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": f"cleanup-crew/{VERSION}"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read() or b"{}")
+
+
 def do_send(dry_run: bool = False, quiet: bool = False) -> str:
     cfg = Config.load()
     with locked_state() as state:
         ready = [r for r in state["queue"] if r["ended"] or now() - r["at"] > SEND_AFTER]
-        ready = [r for r in ready if r["servers"] >= 1][:200]
-    if not ready:
+    sessions = [r for r in ready if r.get("kind", "session") == "session" and r["servers"] >= 1][:200]
+    clears = [r for r in ready if r.get("kind") == "clear" and 0 < r["tokens"] <= CLEAR_TOKENS_MAX][:200]
+    batches = [(b, path, body) for b, path, body in (
+        (sessions, "/v1/usage", payload(sessions)), (clears, "/v1/clears", clears_payload(clears))) if b]
+    if not batches:
         return "cleanupCrew: nothing to send."
-    body = payload(ready)
     if dry_run:
-        return json.dumps(body, indent=2)
+        return json.dumps({path: body for _, path, body in batches}, indent=2)
     if not cfg.share or not cfg.url:
         return "cleanupCrew: sharing is off (/clean share on, and a url in config.toml)."
-    req = urllib.request.Request(
-        cfg.url.rstrip("/") + "/v1/usage", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": f"cleanup-crew/{VERSION}"}, method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            reply = json.loads(r.read() or b"{}")
-    except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
-        return f"cleanupCrew: send failed ({e}); kept for next time."
-    if not reply.get("ok"):
-        return f"cleanupCrew: the server refused: {reply.get('error')}"
-    sent = {r["seq"] for r in ready}
-    with locked_state() as state:
-        state["queue"] = [r for r in state["queue"] if r["seq"] not in sent]
-        state["sent"] += len(sent)
-    return f"cleanupCrew: sent {len(sent)} session record(s) ({reply.get('new', 0)} new)."
+    out = []
+    for batch, path, body in batches:
+        what = "session" if path == "/v1/usage" else "/clear"
+        try:
+            reply = _post(cfg.url.rstrip("/") + path, body)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+            out.append(f"cleanupCrew: sending {what} records failed ({e}); kept for next time.")
+            continue
+        if not reply.get("ok"):
+            out.append(f"cleanupCrew: the server refused the {what} records: {reply.get('error')}")
+            continue
+        sent = {r["seq"] for r in batch}
+        with locked_state() as state:
+            state["queue"] = [r for r in state["queue"] if r["seq"] not in sent]
+            state["sent"] += len(sent)
+        out.append(f"cleanupCrew: sent {len(sent)} {what} record(s) ({reply.get('new', 0)} new).")
+    return "\n".join(out)
 
 
 def send_in_background() -> None:
@@ -1020,11 +1237,16 @@ def handle_command(args: list[str], cwd: str, session_id: str) -> str:
         return do_keep(rest, False)
     if cmd == "share":
         return do_share(rest[0] if rest else "")
+    if cmd == "files":
+        return do_files(rest[0] if rest else "")
+    if cmd == "folder":
+        return do_folder(" ".join(rest))
     if cmd == "send":
         return do_send(dry_run="--dry-run" in rest)
     return (
         "cleanupCrew commands: /clean, /clean dry, /clean stats, /clean restore [NAME|all], "
-        "/clean keep [NAME...], /clean unkeep NAME..., /clean share on|off, /clean send"
+        "/clean keep [NAME...], /clean unkeep NAME..., /clean files off|move|delete, /clean folder PATH, "
+        "/clean share on|off, /clean send"
     )
 
 
@@ -1064,10 +1286,20 @@ def _hook(event: str) -> int:
         send_in_background()
         return 0
     if event == "session-end":
+        cleared = data.get("reason") == "clear" and valid_sid(sid)
+        size = 0
+        if cleared:
+            tp = data.get("transcript_path")
+            path = Path(tp) if tp else transcript_of(sid)
+            size = context_size(path) if path else 0
         with locked_state() as state:
             for r in state["queue"]:
                 if r["sid"] == sid:
                     r["ended"] = True
+            if cleared:
+                record_clear(state, sid, size)
+        if cleared and Config.load().clear_files != "off":
+            sweep_in_background(sid)
         return 0
     if event == "tool-use":
         name = str(data.get("tool_name") or "")
@@ -1086,7 +1318,7 @@ def _hook(event: str) -> int:
 
 COMMAND_MD = """---
 description: Remove excess MCP servers and count the tokens it saves (cleanupCrew)
-argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | share on|off]"
+argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | files off|move|delete | folder PATH | share on|off]"
 disable-model-invocation: true
 ---
 The cleanupCrew hook handles /clean before it reaches you, so you normally never see this.
@@ -1167,6 +1399,18 @@ def main(argv: list[str]) -> int:
         return hook(rest[0] if rest else "")
     if cmd in ("install", "uninstall"):
         print(do_install(uninstall=cmd == "uninstall"))
+        return 0
+    if cmd == "sweep":
+        if not rest or not valid_sid(rest[0]):
+            print("cleanup-crew sweep SESSION_ID")
+            return 2
+        cfg = Config.load()
+        if "--wait" in rest:
+            time.sleep(SWEEP_DELAY)
+        line = sweep(rest[0], cfg.clear_files, cfg.sweep_folder())
+        if line:
+            log(line)
+        print(line or f"cleanupCrew: session files on /clear are {cfg.clear_files}: nothing done.")
         return 0
     if cmd == "send" and "--quiet" in rest:
         do_send()
