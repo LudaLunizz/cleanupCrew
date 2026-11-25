@@ -1,0 +1,311 @@
+// node --test test/   (Node 22.13+; the D1 stand-in is node:sqlite running the real schema.sql)
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+
+import worker, { badgeSvg, short } from "../src/index.js";
+import { DAY_SESSIONS_MAX, MAX_SESSIONS, parsePayload, recordError } from "../src/validate.js";
+
+const NOW = Date.UTC(2026, 10, 25, 12);
+const TODAY = new Date().toISOString().slice(0, 10); // for posts through the Worker (real clock)
+const ID = "7d75b3c23f2e4970";
+const record = (over = {}) => ({
+  v: 1,
+  id: ID,
+  seq: 1,
+  day: "2026-11-25",
+  cycle: 1,
+  servers: 3,
+  tools: 42,
+  tokens: 1200,
+  full_tokens: 18000,
+  basis: "deferred",
+  exact: 1,
+  ...over,
+});
+/** A request body; records without their own seq are numbered 1, 2, 3 ... */
+const body = (...sessions) => ({
+  schema: 1,
+  sessions: (sessions.length ? sessions : [record()]).map((r, i) => ({ day: TODAY, ...r, seq: r.seq ?? i + 1 })),
+});
+const rec = (over = {}) => {
+  const r = record(over);
+  if (!("seq" in over)) delete r.seq; // let body() number it
+  return r;
+};
+
+/** The few D1 calls the Worker uses, on an in-memory SQLite with the real schema. */
+function fakeD1() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  const make = (sql) => ({
+    sql,
+    args: [],
+    bind(...a) {
+      this.args = a;
+      return this;
+    },
+    async first() {
+      return db.prepare(sql).get(...this.args) ?? null;
+    },
+    async all() {
+      return { results: db.prepare(sql).all(...this.args) };
+    },
+  });
+  return {
+    db,
+    prepare: make,
+    async batch(stmts) {
+      return stmts.map((s) => ({ meta: { changes: Number(db.prepare(s.sql).run(...s.args).changes) } }));
+    },
+  };
+}
+const count = (env) => env.DB.db.prepare("SELECT COUNT(*) AS n FROM sessions").get().n;
+
+const post = (b, env, headers = {}) =>
+  worker.fetch(
+    new Request("https://x.test/v1/usage", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: typeof b === "string" ? b : JSON.stringify(b),
+    }),
+    env,
+  );
+const get = (path, env) => worker.fetch(new Request("https://x.test" + path), env);
+
+test("a good record is accepted", () => {
+  assert.equal(recordError(record(), NOW), null);
+  assert.equal(recordError(record({ basis: "full", exact: 0, tools: 0, tokens: 0, full_tokens: 0 }), NOW), null);
+  assert.equal(recordError(record({ day: "2026-01-01" }), NOW), null);
+  assert.equal(recordError(record({ day: "2026-11-26" }), NOW), null); // today + 1
+  const { rows, error } = parsePayload({ schema: 1, sessions: [record()] }, NOW);
+  assert.equal(error, undefined);
+  assert.deepEqual(rows[0], {
+    id: ID, seq: 1, day: "2026-11-25", cycle: 1, servers: 3, tools: 42, tokens: 1200, full_tokens: 18000, basis: "deferred", exact: 1,
+  });
+});
+
+test("every field out of shape or range is refused", () => {
+  const bad = {
+    v: [0, 2, "1", null],
+    id: ["7D75B3C23F2E4970", "7d75b3c23f2e497", "7d75b3c23f2e49701", "not-an-id-at-all", 1234567890123456, null],
+    seq: [0, -1, 1.5, "3", null, 1_000_000_001],
+    day: ["2026-13-40", "2026-02-30", "2025-12-31", "2026-11-27", "2027-06-01", "26-11-25", "2026-11-25T00:00:00Z", 20261125, null],
+    cycle: [0, -1, 1.5, "1", 1_000_001],
+    servers: [0, -1, 201, 2.5, "3"],
+    tools: [-1, 5001, 1.5, "42"],
+    tokens: [-1, 500_001, 1.5, "1200", null],
+    full_tokens: [-1, 2_000_001, 1.5, "18000"],
+    basis: ["Deferred", "partial", "", 1, null],
+    exact: [2, -1, true, false, "1", 0.5, null],
+  };
+  for (const [k, values] of Object.entries(bad)) {
+    for (const v of values) assert.notEqual(recordError(record({ [k]: v }), NOW), null, `${k}=${JSON.stringify(v)}`);
+  }
+  for (const k of Object.keys(record())) {
+    const r = record();
+    delete r[k];
+    assert.equal(recordError(r, NOW), "unexpected fields", `missing ${k}`);
+  }
+});
+
+test("an extra field is refused", () => {
+  for (const extra of [{ name: "github" }, { path: "/home/me/.claude.json" }, { login: "someone" }, { ip: "1.2.3.4" }]) {
+    assert.equal(recordError(record(extra), NOW), "unexpected fields", JSON.stringify(extra));
+  }
+  assert.ok(parsePayload({ schema: 1, sessions: [record()], extra: 1 }, NOW).error);
+  assert.ok(parsePayload({ schema: 1 }, NOW).error);
+  assert.ok(parsePayload([record()], NOW).error);
+  assert.ok(parsePayload(null, NOW).error);
+});
+
+test("tokens may not be more than full_tokens", () => {
+  assert.equal(recordError(record({ tokens: 18001, full_tokens: 18000 }), NOW), "tokens more than full_tokens");
+  assert.equal(recordError(record({ tokens: 18000, full_tokens: 18000 }), NOW), null);
+});
+
+test("one install id per request", () => {
+  const { error } = parsePayload({ schema: 1, sessions: [record(), record({ id: "0123456789abcdef", seq: 2 })] }, NOW);
+  assert.equal(error, "one install id per request");
+});
+
+test("request shape: schema, empty and too many records", () => {
+  assert.ok(parsePayload({ schema: 2, sessions: [record()] }, NOW).error);
+  assert.ok(parsePayload({ schema: "1", sessions: [record()] }, NOW).error);
+  assert.ok(parsePayload({ schema: 1, sessions: [] }, NOW).error);
+  assert.ok(parsePayload({ schema: 1, sessions: {} }, NOW).error);
+  const many = Array.from({ length: MAX_SESSIONS + 1 }, (_, i) => record({ seq: i + 1 }));
+  assert.match(parsePayload({ schema: 1, sessions: many }, NOW).error, /more than 200 records/);
+  assert.equal(parsePayload({ schema: 1, sessions: many.slice(0, MAX_SESSIONS) }, NOW).error, undefined);
+});
+
+test("POST stores records and replies with the counts", async () => {
+  const env = { DB: fakeD1() };
+  const res = await post(body(rec(), rec({ cycle: 2 })), env);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2, capped: 0 });
+  assert.equal(count(env), 2);
+});
+
+test("a bad record stores nothing, not even the good ones", async () => {
+  const env = { DB: fakeD1() };
+  const res = await post(body(rec(), rec({ tokens: 20000 })), env);
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /^record 1: tokens more than full_tokens/);
+  assert.equal(count(env), 0);
+});
+
+test("a resend is stored once (id, seq)", async () => {
+  const env = { DB: fakeD1() };
+  let res = await post(body(rec(), rec()), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2, capped: 0 });
+  res = await post(body(rec(), rec()), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 0, capped: 0 });
+  // same seq with other numbers is still the same record: the first one stays
+  res = await post(body(rec({ seq: 1, tokens: 5 })), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 1, new: 0, capped: 0 });
+  // the same seq twice in one request counts once
+  res = await post(body(rec({ seq: 3 }), rec({ seq: 3 })), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 1, capped: 0 });
+  // another install may use the same seq
+  res = await post(body(rec({ id: "0123456789abcdef", seq: 1 })), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 1, new: 1, capped: 0 });
+  assert.equal(count(env), 4);
+  assert.equal(env.DB.db.prepare("SELECT tokens FROM sessions WHERE id = ? AND seq = 1").get(ID).tokens, 1200);
+});
+
+test("one install adds at most DAY_SESSIONS_MAX sessions a day; the rest are dropped, not refused", async () => {
+  const env = { DB: fakeD1() };
+  const many = (from, n) => Array.from({ length: n }, (_, i) => rec({ seq: from + i }));
+  const first = await (await post(body(...many(1, 150)), env)).json();
+  assert.deepEqual(first, { ok: true, received: 150, new: 150, capped: 0 });
+  // a resend of the old 150 plus 100 new: the old ones use no room, 50 new fit
+  const second = await (await post(body(...many(1, 100), ...many(151, 100)), env)).json();
+  assert.deepEqual(second, { ok: true, received: 200, new: 50, capped: 50 });
+  assert.equal(count(env), DAY_SESSIONS_MAX);
+  const third = await (await post(body(...many(251, 10)), env)).json();
+  assert.deepEqual(third, { ok: true, received: 10, new: 0, capped: 10 });
+  // another install, or another day, has its own allowance
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const other = await (await post(body(rec({ id: "0123456789abcdef", seq: 1 })), env)).json();
+  assert.deepEqual([other.new, other.capped], [1, 0]);
+  const before = await (await post(body(rec({ seq: 999, day: yesterday })), env)).json();
+  assert.deepEqual([before.new, before.capped], [1, 0]);
+  assert.equal(count(env), DAY_SESSIONS_MAX + 2);
+});
+
+test("wrong method, content type, JSON and size", async () => {
+  const env = { DB: fakeD1() };
+  assert.equal((await get("/v1/usage", env)).status, 405);
+  assert.equal((await post(body(), env, { "content-type": "text/plain" })).status, 415);
+  assert.equal((await post("{not json", env)).status, 400);
+  assert.equal((await post("x".repeat(300_000), env)).status, 413);
+  assert.equal(count(env), 0);
+});
+
+test("rate limit answers 429 and stores nothing", async () => {
+  const env = { DB: fakeD1(), RATE: { limit: async () => ({ success: false }) } };
+  const res = await post(body(), env);
+  assert.equal(res.status, 429);
+  assert.equal(count(env), 0);
+});
+
+test("stats are totals only", async () => {
+  const env = { DB: fakeD1() };
+  let res = await get("/v1/stats", env);
+  assert.deepEqual(await res.json(), {
+    installs: 0, sessions: 0, cycles: 0, tokens_saved: 0, full_tokens_saved: 0, exact_sessions: 0,
+  });
+  const other = "0123456789abcdef";
+  await post(body(
+    rec({ cycle: 1, tokens: 1000, full_tokens: 9000, exact: 1 }),
+    rec({ cycle: 1, tokens: 1000, full_tokens: 9000, exact: 1 }),
+    rec({ cycle: 2, tokens: 500, full_tokens: 500, basis: "full", exact: 0 }),
+  ), env);
+  await post(body(rec({ id: other, cycle: 1, tokens: 300, full_tokens: 4000, exact: 0 })), env);
+  res = await get("/v1/stats", env);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+  assert.deepEqual(await res.json(), {
+    installs: 2,
+    sessions: 4,
+    cycles: 3, // (ID, 1), (ID, 2), (other, 1)
+    tokens_saved: 2800,
+    full_tokens_saved: 22500,
+    exact_sessions: 2,
+  });
+  assert.equal((await worker.fetch(new Request("https://x.test/v1/stats", { method: "POST" }), env)).status, 405);
+});
+
+test("badges: shields.io endpoint JSON", async () => {
+  const env = { DB: fakeD1() };
+  await post(body(rec({ tokens: 400_000, full_tokens: 400_000 }), rec({ tokens: 300_000, full_tokens: 300_000 })), env);
+  let res = await get("/v1/badge/saved", env);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+  assert.deepEqual(await res.json(), {
+    schemaVersion: 1, label: "est. tokens saved", message: "700k", color: "brightgreen", cacheSeconds: 300,
+  });
+  res = await get("/v1/badge/sessions", env);
+  assert.deepEqual(await res.json(), {
+    schemaVersion: 1, label: "clean sessions", message: "2", color: "blue", cacheSeconds: 300,
+  });
+  for (const p of ["/v1/badge/", "/v1/badge/toString", "/v1/badge/__proto__", "/v1/badge/saved/x"]) {
+    assert.equal((await get(p, env)).status, 404, p);
+  }
+  res = await worker.fetch(new Request("https://x.test/v1/badge/saved", { method: "POST" }), env);
+  assert.equal(res.status, 405);
+});
+
+test("badges: SVG images drawn by the Worker itself", async () => {
+  const env = { DB: fakeD1() };
+  await post(body(rec({ tokens: 1234, full_tokens: 5000 })), env);
+  let res = await get("/v1/badge/saved.svg", env);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+  let svg = await res.text();
+  assert.match(svg, /^<svg xmlns="http:\/\/www.w3.org\/2000\/svg" width="\d+" height="20"/);
+  assert.match(svg, /<title>est. tokens saved: 1.2k<\/title>/);
+  assert.match(svg, /fill="#4c1"/);
+  svg = await (await get("/v1/badge/sessions.svg", env)).text();
+  assert.match(svg, /<title>clean sessions: 1<\/title>/);
+  assert.match(svg, /fill="#007ec6"/);
+  for (const p of ["/v1/badge/.svg", "/v1/badge/toString.svg", "/v1/badge/saved.svg/x", "/v1/badge/saved.png"]) {
+    assert.equal((await get(p, env)).status, 404, p);
+  }
+  res = await worker.fetch(new Request("https://x.test/v1/badge/saved.svg", { method: "POST" }), env);
+  assert.equal(res.status, 405);
+  assert.match(badgeSvg("a<b", "&", "#fff"), /<title>a&lt;b: &amp;<\/title>/);
+});
+
+test("short numbers for badges", () => {
+  assert.deepEqual([0, 999, 1000, 1234, 99_960, 123_456, 2_712_345, 3e9].map(short),
+    ["0", "999", "1k", "1.2k", "100k", "123k", "2.7M", "3B"]);
+  assert.equal(short(999_499), "999k");
+  assert.equal(short(999_500), "1M");
+  assert.equal(short(999_500_000), "1B");
+});
+
+test("nothing else is served", async () => {
+  const env = { DB: fakeD1() };
+  assert.equal((await get("/", env)).status, 200);
+  for (const p of ["/admin", "/v1", "/v1/usage/x", "/v2/usage", "/v1/stats/"]) {
+    const res = await get(p, env);
+    assert.equal(res.status, 404, p);
+    assert.deepEqual(await res.json(), { ok: false, error: "not found" });
+  }
+});
+
+test("wrangler.toml: rate limiter bound, observability off, the right D1 database", async () => {
+  const toml = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const block = toml.split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
+  assert.match(block, /^name = "cleanup-crew-usage"/m);
+  assert.match(block, /\[\[ratelimits\]\]\s*\nname = "RATE"/);
+  assert.match(block, /limit = 30\n/);
+  assert.match(block, /period = 60\n/);
+  assert.match(block, /\[observability\]\s*\nenabled = false/);
+  assert.match(block, /binding = "DB"\s*\ndatabase_name = "cleanup-crew-usage"/);
+});

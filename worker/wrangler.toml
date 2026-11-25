@@ -1,0 +1,24 @@
+name = "cleanup-crew-usage"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true # https://cleanup-crew-usage.<your-subdomain>.workers.dev, no domain needed
+
+# No request logs or traces are kept for this Worker.
+[observability]
+enabled = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cleanup-crew-usage"
+database_id = "REPLACE-WITH-THE-ID-wrangler-d1-create-PRINTS"
+
+# Rate limit per client: 30 posts a minute to /v1/usage, counted per Cloudflare location (the
+# IP is only the limiter's key, never stored). Needs wrangler 4.36+; period is 10 or 60. A
+# client that is refused gets 429 and keeps its queue for the next send.
+[[ratelimits]]
+name = "RATE"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 30
+  period = 60
