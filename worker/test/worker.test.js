@@ -34,6 +34,7 @@ const body = (...sessions) => ({
 const rec = (over = {}) => {
   const r = record(over);
   if (!("seq" in over)) delete r.seq; // let body() number it
+  if (!("day" in over)) delete r.day; // and date it today: record()'s fixed day goes stale
   return r;
 };
 
