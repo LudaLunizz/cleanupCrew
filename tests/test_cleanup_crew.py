@@ -547,13 +547,19 @@ class Clear(Base):
         self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(t))
         self.assertEqual(self.state()["clears"]["tokens"], 61_502)  # measured before the move
         import time
-        for _ in range(100):
-            if not t.exists():
+        log = self.home / ".local/share/cleanup-crew/log.txt"
+
+        def logged():
+            return log.read_text() if log.exists() else ""
+
+        # the background sweep moves the files first and writes its log line after: wait for both
+        for _ in range(300):
+            if not t.exists() and "/clear moved" in logged():
                 break
             time.sleep(0.1)
         self.assertFalse(t.exists())
         self.assertTrue((self.tmp / "moved" / f"2027-01-15_{SID}" / f"projects/-home-a/{SID}.jsonl").is_file())
-        self.assertIn("/clear moved 6 items", (self.home / ".local/share/cleanup-crew/log.txt").read_text())
+        self.assertIn("/clear moved 6 items", logged())
 
     def test_config_round_trip_and_bad_mode(self):
         cc.do_files("delete")
