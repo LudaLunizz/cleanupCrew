@@ -473,6 +473,82 @@ class Clear(Base):
         (base / "plans" / "keep.md").write_text("keep")
         return proj / f"{sid}.jsonl"
 
+    def noname(self, files="move", folder=True):
+        cfg = self.home / ".config" / "noname"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "clear-files").write_text(files + "\n")
+        out = self.tmp / "noname-cleared"
+        if folder:
+            (cfg / "clear-folder").write_text(str(out) + "\n")
+            out.mkdir(exist_ok=True)  # noname makes it at its first move
+        return out if folder else cfg / "cleared-sessions"
+
+    def noname_move(self, out, sid=SID, day=None, keep_source=False):
+        """What noname's /clear leaves: the session moved to <out>/<day>_<sid>/ (same layout)."""
+        t = self.session(sid)
+        day = day or cc.dt.date.fromtimestamp(cc.now()).isoformat()
+        dest = out / f"{day}_{sid}" / "projects" / "-home-a"
+        dest.mkdir(parents=True)
+        shutil.copy2(t, dest / t.name)
+        if not keep_source:
+            t.unlink()
+        return dest / t.name
+
+    def test_noname_clear_counted_from_its_clear_folder(self):
+        out = self.noname()
+        (out / "unrelated-folder").mkdir(parents=True)
+        self.noname_move(out, OTHER)  # cleared before cleanupCrew looked: not counted
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.assertEqual(self.state()["clears"]["count"], 0)
+        self.noname_move(out, SID)
+        self.hook("session-start", session_id="s2")
+        self.hook("prompt", prompt="hi", session_id="s2")  # seen once, counted once
+        st = self.state()
+        self.assertEqual((st["clears"]["count"], st["clears"]["tokens"]), (1, 61_502))
+        self.assertEqual([r["kind"] for r in st["queue"]].count("clear"), 1)
+        self.assertIn(f"noname /clear: counted from its clear folder ({out})", cc.do_stats())
+
+    def test_noname_clear_waits_for_the_move_to_finish(self):
+        out = self.noname()
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.noname_move(out, SID, keep_source=True)  # copy done, source not deleted yet
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.assertEqual(self.state()["clears"]["count"], 0)
+        (self.home / ".claude/projects/-home-a" / f"{SID}.jsonl").unlink()
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.assertEqual(self.state()["clears"]["count"], 1)
+
+    def test_noname_old_folders_and_other_modes_are_not_counted(self):
+        out = self.noname()
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.noname_move(out, SID, day="2020-01-01")
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.assertEqual(self.state()["clears"]["count"], 0)
+        self.noname(files="delete")
+        self.assertIsNone(cc.noname_clear_folder())
+        self.assertIn("noname /clear: not counted", cc.do_stats())
+
+    def test_noname_default_folder_and_no_noname(self):
+        self.assertIsNone(cc.noname_clear_folder())
+        self.assertNotIn("noname", cc.do_stats())
+        self.assertEqual(self.noname(folder=False), cc.noname_clear_folder())
+
+    def test_noname_folder_missing_is_not_a_first_look(self):
+        out = self.noname()
+        out.rmdir()  # drive not mounted: nothing is remembered yet
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.assertNotIn("noname_seen", self.state()["clears"])
+
+    def test_clear_seen_by_both_is_counted_once(self):
+        out = self.noname()
+        self.hook("prompt", prompt="hi", session_id="s1")
+        t = self.session()
+        self.hook("session-end", session_id=SID, reason="clear", transcript_path=str(t))
+        t.unlink()
+        self.noname_move(out, SID)
+        self.hook("prompt", prompt="hi", session_id="s1")
+        self.assertEqual(self.state()["clears"]["count"], 1)
+
     def test_context_size_is_the_last_main_turn(self):
         t = self.session()
         self.assertEqual(cc.context_size(t), 2 + 60_000 + 1_000 + 500)

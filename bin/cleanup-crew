@@ -14,7 +14,9 @@ keep-list. The next /clean starts a new cycle from 0.
 
 At every /clear it also reads how much context the conversation had (Claude Code's own token
 counts in the transcript): that is what /clear drops. If you switch it on, it then moves or
-deletes the files of the session /clear left (off by default).
+deletes the files of the session /clear left (off by default). noname's own /clear restarts
+claude, so Claude Code never reports it; with noname's clear-files on `move`, each session it
+moves to its clear folder is counted instead (at the next prompt or session start).
 
 Commands (also as /clean <command> inside Claude Code, where they cost 0 tokens):
   clean [--dry-run]       remove the servers, start a new cycle
@@ -849,6 +851,69 @@ def context_size(transcript: Path) -> int:
     return 0
 
 
+def noname_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or str(home() / ".config")) / "noname"
+
+
+def noname_clear_folder() -> Path | None:
+    """The folder noname's /clear moves the session it leaves to, or None when noname is not set
+    to `move` (with `off` or `delete` nothing is left to read, so those clears cannot be counted)."""
+    base = noname_dir()
+    try:
+        if (base / "clear-files").read_text(encoding="utf-8").strip() != "move":
+            return None
+    except OSError:
+        return None
+    try:
+        f = (base / "clear-folder").read_text(encoding="utf-8").strip()
+    except OSError:
+        f = ""
+    p = Path(f) if f else base / "cleared-sessions"
+    return p if p.is_absolute() else None
+
+
+NONAME_MOVED = re.compile(r"(\d{4}-\d{2}-\d{2})_([0-9a-fA-F-]{8,})")
+NONAME_DAYS = 7  # moved folders older than this are not looked at (nor remembered)
+
+
+def scan_noname_clears(state: dict) -> int:
+    """Count the /clears noname did since the last look: one `<day>_<session id>` folder each in
+    its clear folder (noname stops the old claude with a signal, so SessionEnd never says
+    reason=clear). A folder whose transcript is not fully moved yet (still in ~/.claude) is tried
+    again next time. The first look only remembers what is there: those clears came before."""
+    folder = noname_clear_folder()
+    if folder is None:
+        return 0
+    try:
+        names = os.listdir(folder)
+    except OSError:  # drive not mounted, folder not made yet
+        return 0
+    cutoff = (dt.date.fromtimestamp(now()) - dt.timedelta(days=NONAME_DAYS)).isoformat()
+    found = {}
+    for n in names:
+        m = NONAME_MOVED.fullmatch(n)
+        if m and m.group(1) >= cutoff and valid_sid(m.group(2)):
+            found[n] = m.group(2)
+    c = state["clears"]
+    if "noname_seen" not in c:
+        c["noname_seen"] = sorted(found)
+        return 0
+    seen = [n for n in c["noname_seen"] if n[:10] >= cutoff]
+    added = 0
+    for n, sid in sorted(found.items()):
+        if n in seen:
+            continue
+        moved = next(iter((folder / n / "projects").glob(f"*/{sid}.jsonl")), None)
+        if moved is None or transcript_of(sid):
+            continue  # noname is still moving it
+        if record_clear(state, sid, context_size(moved)):
+            added += 1
+            log(f"noname /clear {sid[:8]}: counted from {folder / n}")
+        seen.append(n)
+    c["noname_seen"] = seen
+    return added
+
+
 def record_clear(state: dict, sid: str, size: int) -> bool:
     """Count one /clear that dropped `size` tokens of context. Once per session."""
     c = state["clears"]
@@ -857,7 +922,7 @@ def record_clear(state: dict, sid: str, size: int) -> bool:
     size = min(size, CLEAR_TOKENS_MAX)
     c["count"] += 1
     c["tokens"] += size
-    c["recent"] = (c["recent"] + [sid])[-50:]
+    c["recent"] = (c["recent"] + [sid])[-200:]
     state["seq"] += 1
     rec = {"kind": "clear", "seq": state["seq"], "sid": sid, "day": dt.date.fromtimestamp(now()).isoformat(),
            "at": now(), "ended": True, "tokens": size}
@@ -1086,6 +1151,11 @@ def do_stats() -> str:
         f"Session files on /clear: {cfg.clear_files}"
         + (f" (to {cfg.sweep_folder()})." if cfg.clear_files == "move" else ".")
     )
+    nf = noname_clear_folder()
+    if nf:
+        out.append(f"noname /clear: counted from its clear folder ({nf}).")
+    elif noname_dir().is_dir():
+        out.append("noname /clear: not counted (set noname's clear-files to move to count it).")
     out.append(
         f"Keep-list: {', '.join(cfg.keep) or '(empty)'}. Sharing for the badges: "
         + (f"on, {'once a day' if cfg.every == 'day' else 'every session start'} ({sent} sent, {queued} queued)."
@@ -1299,12 +1369,14 @@ def _hook(event: str) -> int:
             print(json.dumps({"decision": "block", "reason": text}))
             return 0
         with locked_state() as state:
+            scan_noname_clears(state)
             count_session(state, sid)
         return 0
     if event == "session-start":
         keep = Config.load().keep
         back = sorted({s.name for s in find_servers() if s.name not in keep and applies_to(s, cwd)})
         with locked_state() as state:
+            scan_noname_clears(state)
             if back and state["cycle"]:
                 end_cycle(state, f"MCP server(s) back: {', '.join(back)}")
         send_in_background()
