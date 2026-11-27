@@ -68,7 +68,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 
 # Characters per token for tool definitions (JSON with English descriptions) and tool names.
 # An estimate: Claude's tokenizer is not public. README "How the count works" explains it.
