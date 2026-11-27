@@ -344,6 +344,15 @@ class Hooks(Base):
         self.assertIsNone(self.hook("prompt", prompt="please /clean", session_id="s1"))
 
 
+class StatusLine(unittest.TestCase):
+    def test_same_name_in_two_scopes_shows_once(self):
+        c = {"n": 1, "started": "2026-11-26T20:34:18", "sessions": ["a", "b"],
+             "servers": ["solidcraft", "solidcraft", "solidcraft-live"], "saved": 100, "per_session": 50}
+        line = cc.status_line(c)
+        self.assertIn("without solidcraft, solidcraft-live,", line)
+        self.assertEqual(line.count("solidcraft,"), 1)
+
+
 class Usage(Base):
     def test_payload_matches_the_worker(self):
         self.hook("prompt", prompt="/clean", session_id="s0")

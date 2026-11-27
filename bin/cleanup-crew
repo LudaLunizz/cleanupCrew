@@ -1046,15 +1046,20 @@ def do_clean(cwd: str, session_id: str = "", dry_run: bool = False) -> str:
         f"({basis_text}; {fmt(cyc['full'])} with full definitions)."
     )
     if cyc["unmeasured"]:
-        out.append(f"Counted as 0 because they could not be measured: {', '.join(cyc['unmeasured'])}.")
+        out.append(f"Counted as 0 because they could not be measured: {unique_names(cyc['unmeasured'])}.")
     out.append("This session keeps them until Claude Code restarts. Undo: /clean restore")
     return "\n".join(out)
+
+
+def unique_names(names: list) -> str:
+    """One name per server: the same name removed from two scopes is still one server to the reader."""
+    return ", ".join(dict.fromkeys(names))
 
 
 def status_line(c: dict) -> str:
     return (
         f"Cycle {c['n']} (since {c['started'][:16].replace('T', ' ')}): {len(c['sessions'])} session(s) "
-        f"without {', '.join(c['servers'])}, ~{fmt(c['saved'])} tokens saved "
+        f"without {unique_names(c['servers'])}, ~{fmt(c['saved'])} tokens saved "
         f"(~{fmt(c['per_session'])} per session)."
     )
 
