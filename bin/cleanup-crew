@@ -18,6 +18,12 @@ deletes the files of the session /clear left (off by default). noname's own /cle
 claude, so Claude Code never reports it; with noname's clear-files on `move`, each session it
 moves to its clear folder is counted instead (at the next prompt or session start).
 
+Leftover build files: a hook notes every build Claude runs (cargo, npm, pnpm, yarn, bun, gradle,
+zig, cmake) and where its files went, and the folders you pick are searched for build folders.
+`/clean builds` lists what is left over (project folder gone, or unused for N days; inside cargo
+folders that stay: old incremental data and older copies of a crate); nothing is deleted until
+you confirm with `/clean builds delete`. Folders in use by a running build are never touched.
+
 Commands (also as /clean <command> inside Claude Code, where they cost 0 tokens):
   clean [--dry-run]       remove the servers, start a new cycle
   stats                   the current cycle and the totals
@@ -28,8 +34,12 @@ Commands (also as /clean <command> inside Claude Code, where they cost 0 tokens)
   folder [PATH]           where `files move` puts them
   share on|off            opt-in anonymous usage counts for the public badges
   send [--dry-run]        send the queued usage counts now
+  builds [delete]         list leftover build files (delete: delete that list)
+  builds folder [PATH]    pick a folder your build files are in (unfolder PATH: take it off)
+  builds days [N]         build files unused N days count as left over (default 14)
+  builds tracked          the builds the hook noted
   install | uninstall     set up / remove the /clean command and the hooks
-  hook EVENT              hook entry point (prompt, session-start, session-end, tool-use)
+  hook EVENT              hook entry point (prompt, session-start, session-end, tool-use, bash)
   sweep SESSION_ID        move or delete one session's files now (what /clear runs)
 
 Python 3.11+, standard library only. Linux and macOS.
@@ -144,6 +154,8 @@ class Config:
     every: str = "day"  # day | change: how often the background send runs
     clear_files: str = "off"  # off | move | delete
     clear_folder: str = ""  # empty: <data dir>/cleared-sessions
+    build_folders: list[str] = field(default_factory=list)  # searched for leftover build files
+    build_days: int = 14  # build files unused this many days are left over
 
     @staticmethod
     def path() -> Path:
@@ -157,6 +169,8 @@ class Config:
             return cls()
         usage = raw.get("usage", {})
         clear = raw.get("clear", {})
+        builds = raw.get("builds", {})
+        days = builds.get("days", 14)
         files = str(clear.get("files", "off"))
         every = str(usage.get("every", "day"))
         return cls(
@@ -166,6 +180,8 @@ class Config:
             every=every if every in SEND_MODES else "day",
             clear_files=files if files in CLEAR_MODES else "off",
             clear_folder=str(clear.get("folder", "")),
+            build_folders=[str(f) for f in builds.get("folders", [])],
+            build_days=days if isinstance(days, int) and 1 <= days <= 3650 else 14,
         )
 
     def sweep_folder(self) -> Path:
@@ -186,7 +202,12 @@ class Config:
             "# What /clear does with the files of the session it leaves: off, move or delete.\n"
             f"files = {q(self.clear_files)}\n"
             "# Where `move` puts them (empty: ~/.local/share/cleanup-crew/cleared-sessions).\n"
-            f"folder = {q(self.clear_folder)}\n"
+            f"folder = {q(self.clear_folder)}\n\n"
+            "[builds]\n"
+            "# Folders searched for leftover build files (besides the builds the hook notes).\n"
+            f"folders = [{', '.join(q(f) for f in self.build_folders)}]\n"
+            "# Build files not built or read for this many days are left over.\n"
+            f"days = {self.build_days}\n"
         )
         p = self.path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -1310,6 +1331,550 @@ def send_in_background() -> None:
         )
 
 
+# --------------------------------------------------------------------------------- builds
+#
+# Leftover build files. A PostToolUse hook on Bash notes every build Claude runs (cargo, npm,
+# pnpm, yarn, bun, gradle, zig, cmake): the project folder and where its build files went.
+# On top of that every folder the user picked (`/clean builds folder PATH`) is searched for
+# build folders, so builds made outside Claude are found too. `/clean builds` only LISTS what
+# is left over; `/clean builds delete` deletes that list, after checking each entry again.
+
+INCR_DAYS = 2  # cargo incremental/ entries unused this long
+OLD_COPY_DAYS = 3  # older copies of the same crate in a cargo target folder, unused this long
+ACTIVE_SECS = 600  # anything written in the last 10 minutes is a build in progress: never touched
+PLAN_TTL = 3600  # `/clean builds delete` only deletes a list shown in the last hour
+TRACK_MAX = 500  # projects kept in builds.json (the oldest go first)
+SCAN_DEPTH = 5  # how deep a picked folder is searched for build folders
+RESOLVE_EVERY = 24 * 3600  # cargo metadata is asked again for a project at most once a day
+LIST_MAX = 40  # lines in the /clean builds list (the total always counts everything)
+UNIT = re.compile(r"^(.+)-([0-9a-f]{16})$")
+NO_DESCEND = {".git", ".hg", ".svn", "rustup", ".rustup", ".cargo", "cargo-registry", "cargo-git", "registry",
+              "toolchains", "jdk", "sdk", "Android"}
+BUILD_WORD = re.compile(r"(?:^|[\s/;&|(])(cargo|npm|pnpm|yarn|bun|gradlew?|zig|cmake)(?=\s|$)")
+SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
+WRAPPERS = {"time", "nice", "nohup", "env", "command", "exec", "sudo", "rtk", "ionice", "chrt"}
+CARGO_BUILDS = {"build", "b", "test", "t", "run", "r", "check", "c", "clippy", "bench", "doc", "rustc",
+                "nextest", "llvm-cov", "tarpaulin", "miri"}
+JS_BUILDS = {"install", "i", "ci", "add", "run", "build", "test", "exec", "x", "dlx", "rebuild"}
+
+
+def gib(n: int) -> str:
+    if n >= 2**30:
+        return f"{n / 2**30:.1f} GB"
+    if n >= 2**20:
+        return f"{n / 2**20:.0f} MB"
+    return f"{max(n, 0) / 2**10:.0f} kB"
+
+
+def _abs(p: str, cwd: str) -> str:
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(p)))
+
+
+def build_commands(command: str, cwd: str) -> list[dict]:
+    """The builds in one Bash command: [{tool, cwd, args, env}]. `cd X && cargo build` is followed;
+    anything that does not parse is skipped (a missed build only means a later folder scan finds it)."""
+    import shlex
+
+    out: list[dict] = []
+    if not BUILD_WORD.search(command):
+        return out
+    for seg in SEGMENT_SPLIT.split(command):
+        try:
+            words = shlex.split(seg, comments=True)
+        except ValueError:
+            continue
+        env: dict[str, str] = {}
+        while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in WRAPPERS
+                         or words[0].startswith("-") or words[0] == "bypass" or words[0].isdigit()
+                         or words[0] == "timeout"):
+            w = words.pop(0)
+            if "=" in w and not w.startswith("-"):
+                k, v = w.split("=", 1)
+                env[k] = v
+        if not words:
+            continue
+        if words[0] == "cd":
+            if len(words) > 1 and words[1] != "-":
+                cwd = _abs(words[1], cwd)
+            continue
+        if words[0] in ("pushd",) and len(words) > 1:
+            cwd = _abs(words[1], cwd)
+            continue
+        tool = os.path.basename(words[0])
+        args = words[1:]
+        if tool == "gradlew":
+            tool = "gradle"
+        if tool not in ("cargo", "npm", "pnpm", "yarn", "bun", "gradle", "zig", "cmake"):
+            continue
+        sub = next((a for a in args if not a.startswith(("-", "+"))), "")
+        if tool == "cargo" and sub not in CARGO_BUILDS:
+            continue
+        if tool in ("npm", "pnpm", "bun") and sub not in JS_BUILDS:
+            continue
+        if tool == "yarn" and sub and sub not in JS_BUILDS:
+            continue
+        if tool == "zig" and sub != "build":
+            continue
+        if tool == "cmake" and not any(a.startswith(("-B", "--build")) for a in args):
+            continue
+        out.append({"tool": tool, "cwd": cwd, "args": args, "env": env})
+    return out
+
+
+def _opt(args: list[str], *names: str) -> str | None:
+    """The value of --name VALUE, --name=VALUE or -XVALUE (for one-letter names)."""
+    for i, a in enumerate(args):
+        for n in names:
+            if a == n and i + 1 < len(args):
+                return args[i + 1]
+            if a.startswith(n + "=") and n.startswith("--"):
+                return a[len(n) + 1:]
+            if len(n) == 2 and a.startswith(n) and len(a) > 2:
+                return a[2:]
+    return None
+
+
+def _cargo_dirs(project: str, b: dict) -> tuple[str, list[str]]:
+    """(workspace root, [target folder, build folder]) from cargo metadata, so a global
+    build-dir (cargo's [build] build-dir) is followed too."""
+    args, env = b["args"], {**os.environ, **b["env"]}
+    cmd = ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"]
+    mp = _opt(args, "--manifest-path")
+    if mp:
+        cmd += ["--manifest-path", _abs(mp, b["cwd"])]
+    td = _opt(args, "--target-dir")
+    if td:
+        env["CARGO_TARGET_DIR"] = _abs(td, b["cwd"])
+    try:
+        r = subprocess.run(cmd, cwd=project, env=env, capture_output=True, text=True, timeout=8)
+        meta = json.loads(r.stdout) if r.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        meta = {}
+    root = str(meta.get("workspace_root") or project)
+    dirs = [str(meta[k]) for k in ("target_directory", "build_directory") if meta.get(k)]
+    if not dirs:
+        dirs = [env.get("CARGO_TARGET_DIR") or os.path.join(root, "target")]
+    return root, sorted(set(dirs))
+
+
+def build_outputs(b: dict) -> tuple[str, list[str]]:
+    """(project folder, the folders this build writes to)."""
+    tool, args, cwd = b["tool"], b["args"], b["cwd"]
+    if tool == "cargo":
+        return _cargo_dirs(cwd, b)
+    if tool in ("npm", "pnpm", "yarn", "bun"):
+        p = _opt(args, "--prefix", "--dir", "-C", "--cwd") or cwd
+        p = _abs(p, cwd)
+        return p, [os.path.join(p, "node_modules")]
+    if tool == "gradle":
+        p = _abs(_opt(args, "-p", "--project-dir") or cwd, cwd)
+        outs = [os.path.join(p, "build"), os.path.join(p, ".gradle")]
+        with contextlib.suppress(OSError):
+            for sub in os.scandir(p):  # subprojects: <sub>/build next to <sub>/build.gradle(.kts)
+                if sub.is_dir() and any(os.path.exists(os.path.join(sub.path, f))
+                                        for f in ("build.gradle", "build.gradle.kts")):
+                    outs.append(os.path.join(sub.path, "build"))
+        return p, outs
+    if tool == "zig":
+        p = _abs(_opt(args, "--build-file") or cwd, cwd)
+        if os.path.isfile(p):
+            p = os.path.dirname(p)
+        return p, [os.path.join(p, n) for n in (".zig-cache", "zig-cache", "zig-out")]
+    # cmake -B DIR (configure) or --build DIR
+    bdir = _opt(args, "-B", "--build")
+    src = _abs(_opt(args, "-S") or cwd, cwd)
+    return src, [_abs(bdir, cwd)] if bdir else []
+
+
+@contextlib.contextmanager
+def locked_builds():
+    d = data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".builds-lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read_json(d / "builds.json", {})
+        data.setdefault("version", 1)
+        data.setdefault("projects", {})
+        data.setdefault("deleted", {"count": 0, "bytes": 0})
+        yield data
+        write_json(d / "builds.json", data)
+
+
+def track_builds(command: str, cwd: str) -> int:
+    """Note the builds in one Bash command. Returns how many were noted."""
+    found = build_commands(command, cwd)
+    if not found:
+        return 0
+    t = now()
+    with locked_builds() as data:
+        projects = data["projects"]
+        for b in found:
+            # cargo metadata takes a moment: ask it once a day per project, unless the command
+            # points cargo somewhere else (--target-dir, --manifest-path, CARGO_TARGET_DIR=)
+            known = None
+            if b["tool"] == "cargo" and not _opt(b["args"], "--target-dir", "--manifest-path") \
+                    and "CARGO_TARGET_DIR" not in b["env"]:
+                known = next((k for k, v in projects.items() if v.get("tool") == "cargo"
+                              and t - v.get("resolved", 0) < RESOLVE_EVERY
+                              and (b["cwd"] == k or b["cwd"].startswith(k + os.sep))), None)
+            if known:
+                project, outs = known, projects[known]["outputs"]
+            else:
+                project, outs = build_outputs(b)
+            e = projects.setdefault(project, {"tool": b["tool"], "first": t, "builds": 0, "outputs": []})
+            e["last"] = t
+            e["builds"] = e.get("builds", 0) + 1
+            e["outputs"] = sorted(set(e.get("outputs", [])) | set(outs))
+            if b["tool"] == "cargo" and not known:
+                e["resolved"] = t
+        if len(projects) > TRACK_MAX:
+            for k in sorted(projects, key=lambda k: projects[k].get("last", 0))[: len(projects) - TRACK_MAX]:
+                del projects[k]
+    return len(found)
+
+
+def _walk_stats(p: Path) -> tuple[float, int]:
+    """(newest file use, total size) under p. Folder times are left out: listing a folder or
+    deleting in it bumps them. Use = the later of mtime and atime (relatime moves atime once a day)."""
+    try:
+        st = p.lstat()
+    except OSError:
+        return 0.0, 0
+    if not p.is_dir() or p.is_symlink():
+        return max(st.st_mtime, st.st_atime), st.st_size
+    best, total = 0.0, 0
+    for dirpath, _, files in os.walk(p):
+        for n in files:
+            try:
+                s = os.lstat(os.path.join(dirpath, n))
+            except OSError:
+                continue
+            total += s.st_size
+            best = max(best, s.st_mtime, s.st_atime)
+    return best or st.st_mtime, total
+
+
+def cargo_busy(p: Path) -> bool:
+    """True while a cargo build holds a .cargo-lock somewhere in p."""
+    for dirpath, dirs, files in os.walk(p):
+        if ".cargo-lock" in files:
+            try:
+                with open(os.path.join(dirpath, ".cargo-lock"), "a") as f:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+            except BlockingIOError:
+                return True
+            except OSError:
+                pass
+        # locks sit in profile folders (debug/, <triple>/release/), never deep
+        if len(Path(dirpath).relative_to(p).parts) >= 3:
+            dirs[:] = []
+        else:
+            dirs[:] = [d for d in dirs if d not in ("deps", "build", ".fingerprint", "incremental")]
+    return False
+
+
+def build_kind(p: Path) -> str | None:
+    """What kind of build folder p is, or None. Only these are ever deleted."""
+    name = p.name
+    if (p / ".rustc_info.json").exists() or ((p / "CACHEDIR.TAG").exists() and any(
+            (p / d).is_dir() for d in ("debug", "release"))):
+        return "cargo"
+    if name == "node_modules":
+        return "node"
+    if name in (".zig-cache", "zig-cache"):
+        return "zig"
+    if name == "zig-out" and any((p.parent / f).exists() for f in ("build.zig", "build.zig.zon")):
+        return "zig"
+    if name == "build" and any((p.parent / f).exists() for f in ("build.gradle", "build.gradle.kts")):
+        return "gradle"
+    if name == ".gradle" and any((p.parent / f).exists() for f in ("settings.gradle", "settings.gradle.kts",
+                                                                     "build.gradle", "build.gradle.kts")):
+        return "gradle"
+    if (p / "CMakeCache.txt").exists():
+        return "cmake"
+    return None
+
+
+def unsafe_target(p: Path) -> bool:
+    """Folders that are never deleted, whatever a record says."""
+    try:
+        r = p.resolve()
+    except OSError:
+        return True
+    h = home().resolve()
+    return (r == Path(r.anchor) or r == h or h.is_relative_to(r) or r == claude_dir().resolve()
+            or len(r.parts) < 3 or p.is_symlink())
+
+
+def scan_folder(base: Path) -> list[Path]:
+    """Build folders under a picked folder (the picked folder itself is never one of them)."""
+    found: list[Path] = []
+    for dirpath, dirs, _ in os.walk(base):
+        here = Path(dirpath)
+        depth = len(here.relative_to(base).parts)
+        keep = []
+        for d in sorted(dirs):
+            p = here / d
+            if p.is_symlink():
+                continue
+            if build_kind(p):
+                found.append(p)
+            elif (p / "CACHEDIR.TAG").exists() or d in NO_DESCEND:
+                continue  # a tool's own cache (cargo registry, Gradle caches, toolchains): not ours
+            elif depth + 1 < SCAN_DEPTH:
+                keep.append(d)
+        dirs[:] = keep
+    return found
+
+
+def _profiles(target: Path):
+    """cargo profile folders (debug/, release/, <triple>/debug/ ...): the parents of .fingerprint."""
+    for dirpath, dirs, _ in os.walk(target):
+        rel = len(Path(dirpath).relative_to(target).parts)
+        if ".fingerprint" in dirs:
+            yield Path(dirpath)
+        dirs[:] = [d for d in dirs if rel < 3 and d not in ("deps", "build", ".fingerprint", "incremental")]
+
+
+def cargo_inside(target: Path, t: float) -> list[dict]:
+    """Inside a cargo folder that stays: unused incremental/ entries and older copies of a crate."""
+    items: list[dict] = []
+    for prof in _profiles(target):
+        inc = prof / "incremental"
+        if inc.is_dir():
+            for e in inc.iterdir():
+                used, size = _walk_stats(e)
+                if t - used > INCR_DAYS * 86400:
+                    items.append({"path": str(e), "size": size, "used": used,
+                                  "why": f"cargo incremental, unused {INCR_DAYS}+ days"})
+        groups: dict[str, list[tuple[float, str]]] = {}
+        with contextlib.suppress(OSError):
+            for e in (prof / ".fingerprint").iterdir():
+                m = UNIT.match(e.name)
+                if m:
+                    groups.setdefault(m.group(1), []).append((_walk_stats(e)[0], m.group(2)))
+        for name, units in groups.items():
+            if len(units) < 2:
+                continue
+            units.sort(reverse=True)
+            crate = name.replace("-", "_")
+            for used, h in units[1:]:  # the newest copy always stays
+                if t - used <= OLD_COPY_DAYS * 86400:
+                    continue
+                for sub in ("deps", "build", ".fingerprint"):
+                    with contextlib.suppress(OSError):
+                        for f in (prof / sub).iterdir():
+                            if h in f.name and f.name.startswith((name, crate, "lib" + crate)):
+                                u, size = _walk_stats(f)
+                                items.append({"path": str(f), "size": size, "used": max(u, used),
+                                              "why": f"older copy of crate {name}"})
+    return items
+
+
+def find_leftovers(cfg: Config) -> tuple[list[dict], list[str]]:
+    """(leftover build files, notes). Every entry: path, size, used, why."""
+    t = now()
+    days = cfg.build_days
+    notes: list[str] = []
+    projects = read_json(data_dir() / "builds.json", {}).get("projects", {})
+    owner: dict[str, str] = {}  # build folder -> the tracked project it belongs to
+    for proj, e in projects.items():
+        for o in e.get("outputs", []):
+            owner[os.path.normpath(o)] = proj
+    candidates: dict[str, None] = {o: None for o in owner}
+    inside: list[Path] = []
+    for f in cfg.build_folders:
+        base = Path(f)
+        if not base.is_dir():
+            notes.append(f"picked folder not there (drive not mounted?): {f}")
+            continue
+        if build_kind(base) == "cargo":
+            inside.append(base)  # the picked folder itself is never deleted, only trimmed
+            continue
+        for p in scan_folder(base):
+            candidates.setdefault(os.path.normpath(str(p)), None)
+    items: list[dict] = []
+    for c in candidates:
+        p = Path(c)
+        if not p.is_dir() or unsafe_target(p):
+            continue
+        kind = build_kind(p)
+        if not kind:
+            continue  # a recorded folder that no longer looks like a build folder: leave it
+        proj = owner.get(c)
+        if kind == "cargo" and cargo_busy(p):
+            notes.append(f"building right now, skipped: {c}")
+            continue
+        used, size = _walk_stats(p)
+        if t - used < ACTIVE_SECS:
+            notes.append(f"written in the last {ACTIVE_SECS // 60} minutes, skipped: {c}")
+            continue
+        gone = bool(proj) and not os.path.exists(proj) and os.path.isdir(os.path.dirname(proj))
+        if gone:
+            why = f"its project folder is gone ({proj})"
+        elif t - used > days * 86400:
+            why = f"{kind} build files, unused {int((t - used) // 86400)} days"
+        else:
+            if kind == "cargo":
+                items.extend(cargo_inside(p, t))
+            continue
+        items.append({"path": c, "size": size, "used": used, "why": why})
+    for base in inside:
+        if cargo_busy(base):
+            notes.append(f"building right now, skipped: {base}")
+        else:
+            items.extend(cargo_inside(base, t))
+    items.sort(key=lambda i: -i["size"])
+    return items, notes
+
+
+def plan_path() -> Path:
+    return data_dir() / "builds-plan.json"
+
+
+def do_builds_list() -> str:
+    cfg = Config.load()
+    items, notes = find_leftovers(cfg)
+    total = sum(i["size"] for i in items)
+    write_json(plan_path(), {"made": now(), "items": items})
+    lines = []
+    if not cfg.build_folders and not read_json(data_dir() / "builds.json", {}).get("projects"):
+        lines.append("cleanupCrew builds: no builds noted yet and no folder picked. "
+                     "Pick the folder your build files are in: /clean builds folder PATH")
+        return "\n".join(lines)
+    if not items:
+        lines.append(f"cleanupCrew builds: nothing left over (rule: unused {cfg.build_days}+ days, "
+                     "or the project folder is gone).")
+    else:
+        lines.append(f"cleanupCrew builds: {len(items)} leftover(s), {gib(total)} would be freed:")
+        for i in items[:LIST_MAX]:
+            lines.append(f"  {gib(i['size']):>8}  {i['path']}  ({i['why']})")
+        if len(items) > LIST_MAX:
+            rest = items[LIST_MAX:]
+            lines.append(f"  ... and {len(rest)} more ({gib(sum(i['size'] for i in rest))})")
+        lines.append("Nothing is deleted yet. To delete this list: /clean builds delete "
+                     f"(within {PLAN_TTL // 60} minutes). Build files are rebuilt by the next build.")
+    lines += [f"note: {n}" for n in notes[:10]]
+    return "\n".join(lines)
+
+
+def do_builds_delete() -> str:
+    plan = read_json(plan_path(), {})
+    if not plan or now() - plan.get("made", 0) > PLAN_TTL:
+        return "cleanupCrew builds: no list from the last hour. Run /clean builds first, check it, then delete."
+    freed, done, skipped = 0, 0, []
+    for i in plan.get("items", []):
+        p = Path(i["path"])
+        if not p.exists():
+            continue
+        if unsafe_target(p):
+            skipped.append(f"{p} (not a folder cleanupCrew deletes)")
+            continue
+        if p.is_dir() and cargo_busy(p):
+            skipped.append(f"{p} (building right now)")
+            continue
+        used, size = _walk_stats(p)
+        if used > i.get("used", 0) + 1:
+            skipped.append(f"{p} (used since the list was made)")
+            continue
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+        if not p.exists():
+            freed += size
+            done += 1
+            log(f"builds: deleted {gib(size)} {p} ({i['why']})")
+        else:
+            skipped.append(f"{p} (could not delete all of it)")
+    plan_path().unlink(missing_ok=True)
+    with locked_builds() as data:
+        data["deleted"]["count"] += done
+        data["deleted"]["bytes"] += freed
+    out = [f"cleanupCrew builds: deleted {done}, freed {gib(freed)}."]
+    out += [f"skipped: {s}" for s in skipped[:10]]
+    if len(skipped) > 10:
+        out.append(f"... and {len(skipped) - 10} more skipped")
+    return "\n".join(out)
+
+
+def do_builds_folder(arg: str, add: bool = True) -> str:
+    cfg = Config.load()
+    if not arg:
+        if not cfg.build_folders:
+            return "cleanupCrew builds: no folder picked. Add one: /clean builds folder PATH"
+        return "cleanupCrew builds: picked folders:\n" + "\n".join(f"  {f}" for f in cfg.build_folders)
+    p = Path(arg).expanduser()
+    if not p.is_absolute():
+        return "cleanupCrew builds: give the full path (starting with / or ~)."
+    p = Path(os.path.normpath(p))
+    if not add:
+        if str(p) not in cfg.build_folders:
+            return f"cleanupCrew builds: {p} was not picked."
+        cfg.build_folders.remove(str(p))
+        cfg.save()
+        return f"cleanupCrew builds: {p} taken off. Its build files are no longer searched."
+    if not p.is_dir():
+        return f"cleanupCrew builds: {p} is not a folder."
+    if p == Path(p.anchor) or p == home() or home().is_relative_to(p):
+        return "cleanupCrew builds: pick the folder your build files are in, not / or your home folder."
+    if str(p) not in cfg.build_folders:
+        cfg.build_folders.append(str(p))
+        cfg.save()
+    return (f"cleanupCrew builds: {p} picked. /clean builds lists what is left over in it "
+            "(nothing is deleted without /clean builds delete).")
+
+
+def do_builds_days(arg: str) -> str:
+    cfg = Config.load()
+    if not arg:
+        return f"cleanupCrew builds: build files count as left over after {cfg.build_days} unused days."
+    if not arg.isdigit() or not 1 <= int(arg) <= 3650:
+        return "cleanupCrew builds: give a number of days (1 to 3650)."
+    cfg.build_days = int(arg)
+    cfg.save()
+    return f"cleanupCrew builds: build files count as left over after {cfg.build_days} unused days."
+
+
+def do_builds_tracked() -> str:
+    data = read_json(data_dir() / "builds.json", {})
+    projects = data.get("projects", {})
+    if not projects:
+        return "cleanupCrew builds: no builds noted yet (the hook notes every build Claude runs)."
+    lines = [f"cleanupCrew builds: {len(projects)} project(s) noted:"]
+    for proj, e in sorted(projects.items(), key=lambda kv: -kv[1].get("last", 0))[:LIST_MAX]:
+        mark = "" if os.path.exists(proj) else "  [folder gone]"
+        lines.append(f"  {e.get('tool')}  {proj}  last {iso(e.get('last', 0))[:16]}, "
+                     f"{e.get('builds', 0)} build(s){mark}")
+        for o in e.get("outputs", []):
+            lines.append(f"      -> {o}")
+    d = data.get("deleted", {})
+    if d.get("count"):
+        lines.append(f"Deleted so far: {d['count']} leftover(s), {gib(d['bytes'])}.")
+    return "\n".join(lines)
+
+
+def do_builds(rest: list[str]) -> str:
+    sub = rest[0] if rest else ""
+    arg = " ".join(rest[1:])
+    if sub in ("", "list", "dry"):
+        return do_builds_list()
+    if sub == "delete":
+        return do_builds_delete()
+    if sub == "folder":
+        return do_builds_folder(arg)
+    if sub in ("unfolder", "forget"):
+        return do_builds_folder(arg, add=False)
+    if sub == "days":
+        return do_builds_days(arg)
+    if sub in ("tracked", "noted"):
+        return do_builds_tracked()
+    return ("cleanupCrew builds commands: /clean builds (list leftovers), /clean builds delete, "
+            "/clean builds folder [PATH], /clean builds unfolder PATH, /clean builds days [N], "
+            "/clean builds tracked")
+
+
 # ---------------------------------------------------------------------------------- hooks
 
 CLEAN = re.compile(r"^\s*/clean(?:\s+(.*))?$", re.S)
@@ -1337,10 +1902,12 @@ def handle_command(args: list[str], cwd: str, session_id: str) -> str:
         return do_folder(" ".join(rest))
     if cmd == "send":
         return do_send(dry_run="--dry-run" in rest)
+    if cmd == "builds":
+        return do_builds(rest)
     return (
         "cleanupCrew commands: /clean, /clean dry, /clean stats, /clean restore [NAME|all], "
         "/clean keep [NAME...], /clean unkeep NAME..., /clean files off|move|delete, /clean folder PATH, "
-        "/clean share on|off, /clean send"
+        "/clean share on|off, /clean send, /clean builds [delete | folder PATH | unfolder PATH | days N | tracked]"
     )
 
 
@@ -1397,6 +1964,11 @@ def _hook(event: str) -> int:
         if cleared and Config.load().clear_files != "off":
             sweep_in_background(sid)
         return 0
+    if event == "bash":
+        cmd = (data.get("tool_input") or {}).get("command")
+        if isinstance(cmd, str) and cmd:
+            track_builds(cmd, cwd)
+        return 0
     if event == "tool-use":
         name = str(data.get("tool_name") or "")
         if name.startswith("mcp__"):
@@ -1414,7 +1986,7 @@ def _hook(event: str) -> int:
 
 COMMAND_MD = """---
 description: Remove excess MCP servers and count the tokens it saves (cleanupCrew)
-argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | files off|move|delete | folder PATH | share on|off]"
+argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | files off|move|delete | folder PATH | share on|off | builds [delete|folder PATH]]"
 disable-model-invocation: true
 ---
 The cleanupCrew hook handles /clean before it reaches you, so you normally never see this.
@@ -1422,12 +1994,13 @@ If you do, the hook is not installed: run `cleanup-crew $ARGUMENTS` (or `cleanup
 when there are no arguments) and show its output to the user word for word. Do nothing else.
 """
 
-HOOKS = {
-    "UserPromptSubmit": (None, "prompt", 180),
-    "SessionStart": (None, "session-start", 15),
-    "SessionEnd": (None, "session-end", 15),
-    "PostToolUse": ("mcp__.*", "tool-use", 15),
-}
+HOOKS = [
+    ("UserPromptSubmit", None, "prompt", 180),
+    ("SessionStart", None, "session-start", 15),
+    ("SessionEnd", None, "session-end", 15),
+    ("PostToolUse", "mcp__.*", "tool-use", 15),
+    ("PostToolUse", "Bash", "bash", 20),  # notes the builds Claude runs (/clean builds)
+]
 MARK = re.compile(r"cleanup-crew\"? hook ")
 
 
@@ -1467,7 +2040,7 @@ def do_install(uninstall: bool = False) -> str:
         shutil.copy2(me, bin_path)
         bin_path.chmod(0o755)
     hooks = settings.setdefault("hooks", {})
-    for event, (matcher, arg, timeout) in HOOKS.items():
+    for event, matcher, arg, timeout in HOOKS:
         group: dict = {"hooks": [{"type": "command", "command": f'"$HOME/.local/bin/cleanup-crew" hook {arg}',
                                   "timeout": timeout}]}
         if matcher:
@@ -1476,7 +2049,7 @@ def do_install(uninstall: bool = False) -> str:
     write_json(settings_path, settings)
     cmd_path.parent.mkdir(parents=True, exist_ok=True)
     cmd_path.write_text(COMMAND_MD, encoding="utf-8")
-    return (f"cleanupCrew {VERSION} installed: {bin_path}, {cmd_path}, 4 hooks in {settings_path} "
+    return (f"cleanupCrew {VERSION} installed: {bin_path}, {cmd_path}, {len(HOOKS)} hooks in {settings_path} "
             "(backup settings.json.bak-cleanup-crew). Restart Claude Code, then type /clean.")
 
 

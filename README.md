@@ -8,7 +8,8 @@ The badges add up the counts of everyone who switched sharing on (`/clean share 
 
 `/clean` for Claude Code. It removes the MCP servers you added yourself and counts the tokens
 that saves in every session afterwards. It also counts the context every `/clear` drops, and
-can move or delete the files of the session `/clear` leaves behind.
+can move or delete the files of the session `/clear` leaves behind, and it finds the leftover
+build files of your projects (`/clean builds`).
 
 Every MCP server you set up puts its tools into every Claude Code session, also when you don't use
 them. After a session that needed a few servers, `/clean` takes them all out again in one step and
@@ -49,6 +50,12 @@ Code works: a running process keeps the servers it started with.
 | `/clean files off\|move\|delete` | What `/clear` does with the files of the session it leaves (default `off`) |
 | `/clean folder PATH` | Where `files move` puts them |
 | `/clean share on\|off` | Opt-in anonymous counts for the public badges |
+| `/clean builds` | List leftover build files and what deleting them frees (deletes nothing) |
+| `/clean builds delete` | Delete the list `/clean builds` showed (within an hour) |
+| `/clean builds folder PATH` | Pick a folder your build files are in (`/clean builds folder` shows them) |
+| `/clean builds unfolder PATH` | Stop searching that folder |
+| `/clean builds days N` | Build files unused this many days count as left over (default 14) |
+| `/clean builds tracked` | The builds the hook noted, and where their files went |
 
 The same commands work in a terminal: `cleanup-crew stats`, `cleanup-crew clean --dry-run`, and so on.
 
@@ -130,6 +137,36 @@ never holds up Claude Code. What it did is in `log.txt`. Only a real `/clear` tr
 quitting or `/exit`. Front ends that start a new `claude` process for their own `/clear` (such as
 noname, which has the same option built in) do not trigger the move either; noname moves its own.
 
+## Leftover build files
+
+Builds leave a lot behind: old `target/` folders, a global cargo `build-dir` full of folders for
+worktrees and clones that are long gone, `node_modules` of projects you stopped, Gradle and Zig
+caches. cleanupCrew follows the builds so it knows what can go.
+
+- **The builds Claude runs.** A PostToolUse hook on Bash notes every build command (`cargo`
+  build/test/run/check/clippy/..., `npm`/`pnpm`/`yarn`/`bun` install/run/..., `gradle`/`gradlew`,
+  `zig build`, `cmake -B`/`--build`): the project folder and where its build files go. `cd X &&`
+  and options like `--target-dir`, `--manifest-path` and `--prefix` are followed. For cargo it asks
+  `cargo metadata` (once a day per project), so a global `build-dir` is followed too.
+- **The folders you pick.** `/clean builds folder PATH` adds a folder (your projects folder, a
+  build cache drive, ...). It is searched 5 levels deep for build folders, so builds you ran
+  yourself are found too. Tool caches (cargo registry, Gradle caches, toolchains) are left alone.
+
+Left over is:
+
+- a build folder whose project folder is gone (only if the folder above it is still there, so a
+  drive that is not mounted does not count as gone);
+- a build folder with no file built or read for 14 days (`/clean builds days N`);
+- inside a cargo folder that stays: `incremental/` data unused for 2 days, and older copies of a
+  crate (the newest copy always stays) unused for 3 days.
+
+`/clean builds` only lists. It shows the biggest ones, the total, and saves the list.
+`/clean builds delete` deletes that list, and only within an hour. It checks each entry again
+first and skips anything used since the list was made, anything a running cargo build has
+locked, and anything written in the last 10 minutes. `/`, your home folder and the Claude folder
+are never deleted. What was deleted is written to `log.txt`. Build files are rebuilt by the next
+build, so the worst case is a slower build.
+
 ## Install
 
 Needs Python 3.11+ (standard library only), Claude Code, Linux or macOS.
@@ -141,8 +178,10 @@ cd cleanupCrew
 ```
 
 `install` copies the program to `~/.local/bin/cleanup-crew`. It writes the `/clean` command to
-`~/.claude/commands/clean.md` and adds four hooks to `~/.claude/settings.json`: UserPromptSubmit,
-SessionStart, SessionEnd (which also handles `/clear`), and PostToolUse for `mcp__*` tools. Your own hooks stay as they are.
+`~/.claude/commands/clean.md` and adds five hooks to `~/.claude/settings.json`: UserPromptSubmit,
+SessionStart, SessionEnd (which also handles `/clear`), PostToolUse for `mcp__*` tools, and
+PostToolUse for Bash (notes builds). Your own hooks stay as they are. Run `install` again after
+an update to get new hooks.
 Before the change, `settings.json` is backed up as `settings.json.bak-cleanup-crew`. Restart
 Claude Code afterwards.
 
@@ -159,11 +198,13 @@ cleanup-crew clean --dry-run
 
 | Path | What |
 |---|---|
-| `~/.config/cleanup-crew/config.toml` | keep-list, sharing on/off, badge address, `/clear` files and folder |
+| `~/.config/cleanup-crew/config.toml` | keep-list, sharing on/off, badge address, `/clear` files and folder, build folders and days |
 | `~/.local/share/cleanup-crew/state.json` | the current cycle, earlier cycles, records waiting to be sent |
 | `~/.local/share/cleanup-crew/removed/<time>/` | every definition `/clean` removed (what `restore` uses) |
 | `~/.local/share/cleanup-crew/usage.jsonl` | one line per counted session and per `/clear` |
 | `~/.local/share/cleanup-crew/cleared-sessions/` | where `/clean files move` puts sessions, unless you set a folder |
+| `~/.local/share/cleanup-crew/builds.json` | the builds the hook noted: project, tool, last build, build folders |
+| `~/.local/share/cleanup-crew/builds-plan.json` | the last `/clean builds` list (what `delete` deletes) |
 | `~/.local/share/cleanup-crew/log.txt` | what was removed, restored, and why a cycle ended |
 
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `CLAUDE_CONFIG_DIR` are respected.

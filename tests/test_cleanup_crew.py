@@ -750,5 +750,227 @@ class Misc(unittest.TestCase):
         self.assertEqual([cc.fmt(x) for x in (5, 1234, 12345, 2_500_000)], ["5", "1.2k", "12k", "2.5M"])
 
 
+class Builds(Base):
+    """Leftover build files: the Bash hook notes builds, /clean builds lists, delete deletes."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved_path = os.environ.get("PATH", "")
+        # a fake cargo: `cargo metadata` answers like cargo 1.91+ with a global build-dir
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        self.bdir = self.tmp / "cache" / "cargo" / "ab" / "0123456789abcd"
+        fake = bindir / "cargo"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f"exec '{sys.executable}' -c 'import json,os;print(json.dumps({{"
+            "\"workspace_root\": os.getcwd(), "
+            "\"target_directory\": os.environ.get(\"CARGO_TARGET_DIR\") or os.path.join(os.getcwd(), \"target\"), "
+            f"\"build_directory\": \"{self.bdir}\"}}))'\n")
+        fake.chmod(0o755)
+        os.environ["PATH"] = f"{bindir}{os.pathsep}{self.saved_path}"
+        self.t = cc.now()
+
+    def tearDown(self):
+        os.environ["PATH"] = self.saved_path
+        super().tearDown()
+
+    def age(self, path, days):
+        t = self.t - days * 86400
+        for dirpath, _, files in os.walk(path):
+            for n in files:
+                os.utime(os.path.join(dirpath, n), (t, t))
+        if Path(path).is_file():
+            os.utime(path, (t, t))
+
+    def cargo_dir(self, path, days=30):
+        path = Path(path)
+        (path / "debug" / ".fingerprint").mkdir(parents=True)
+        (path / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        (path / "debug" / "app").write_bytes(b"x" * 5000)
+        self.age(path, days)
+        return path
+
+    def test_build_commands_parsing(self):
+        cwd = str(self.proj)
+        tools = lambda c: [(b["tool"], b["cwd"]) for b in cc.build_commands(c, cwd)]  # noqa: E731
+        self.assertEqual(tools("cd sub && cargo build --release"), [("cargo", f"{cwd}/sub")])
+        self.assertEqual(tools("rtk bypass cargo clippy -- -D warnings"), [("cargo", cwd)])
+        self.assertEqual(tools("timeout 60 cargo +nightly test"), [("cargo", cwd)])
+        b = cc.build_commands("CARGO_TARGET_DIR=/tmp/t cargo b", cwd)[0]
+        self.assertEqual(b["env"], {"CARGO_TARGET_DIR": "/tmp/t"})
+        self.assertEqual(tools("npm ci; yarn; ./gradlew assembleDebug | tail; zig build"),
+                         [("npm", cwd), ("yarn", cwd), ("gradle", cwd), ("zig", cwd)])
+        self.assertEqual(tools("cmake --build build -j8"), [("cmake", cwd)])
+        for none in ("git status", "cargo fmt", "cargo --version", "echo cargo build", "npm view x",
+                     "zig fmt .", "cmake --version", "grep cargo Cargo.toml", "ls 'unclosed"):
+            self.assertEqual(tools(none), [], none)
+
+    def test_hook_notes_cargo_build_and_outputs(self):
+        self.hook("bash", tool_name="Bash", tool_input={"command": "cargo build"}, cwd=str(self.proj))
+        self.hook("bash", tool_name="Bash", tool_input={"command": "git status"}, cwd=str(self.proj))
+        data = json.loads((self.home / ".local/share/cleanup-crew/builds.json").read_text())
+        e = data["projects"][str(self.proj)]
+        self.assertEqual(e["tool"], "cargo")
+        self.assertEqual(e["builds"], 1)
+        self.assertEqual(e["outputs"], sorted([str(self.proj / "target"), str(self.bdir)]))
+        # a second build in a subfolder counts for the same project (metadata not asked again)
+        (self.proj / "src").mkdir()
+        cc.track_builds("cargo test", str(self.proj / "src"))
+        data = json.loads((self.home / ".local/share/cleanup-crew/builds.json").read_text())
+        self.assertEqual(list(data["projects"]), [str(self.proj)])
+        self.assertEqual(data["projects"][str(self.proj)]["builds"], 2)
+
+    def test_npm_gradle_zig_cmake_outputs(self):
+        (self.proj / "app").mkdir()
+        (self.proj / "app" / "build.gradle.kts").write_text("")
+        out = lambda c: cc.build_outputs(cc.build_commands(c, str(self.proj))[0])  # noqa: E731
+        self.assertEqual(out("npm install --prefix web"), (f"{self.proj}/web", [f"{self.proj}/web/node_modules"]))
+        proj, outs = out("./gradlew build")
+        self.assertIn(f"{self.proj}/app/build", outs)
+        self.assertIn(f"{self.proj}/.gradle", outs)
+        self.assertIn(f"{self.proj}/.zig-cache", out("zig build")[1])
+        self.assertEqual(out("cmake -S . -B out")[1], [f"{self.proj}/out"])
+
+    def test_orphan_idle_recent_and_picked_folder(self):
+        # tracked project, then its folder is deleted: its global build folder is left over even if new
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        cc.track_builds("cargo build", str(gone))
+        self.cargo_dir(self.bdir, days=1)
+        shutil.rmtree(gone)
+        # picked folder: an old target (left over), a new one (kept), node_modules (old), a registry
+        picked = self.tmp / "work"
+        old = self.cargo_dir(picked / "old" / "target", days=30)
+        self.cargo_dir(picked / "new" / "target", days=1)
+        nm = picked / "web" / "node_modules" / "x"
+        nm.mkdir(parents=True)
+        (nm / "i.js").write_text("1")
+        self.age(nm.parent, 40)
+        reg = picked / "cargo-home" / "registry"
+        (reg / "cache").mkdir(parents=True)
+        (reg / "CACHEDIR.TAG").write_text("x")
+        (reg / "cache" / "crate.crate").write_text("x")
+        self.age(reg, 90)
+        self.assertIn("picked", cc.do_builds_folder(str(picked)))
+        items, notes = cc.find_leftovers(cc.Config.load())
+        paths = {i["path"]: i["why"] for i in items}
+        self.assertIn("project folder is gone", paths[str(self.bdir)])
+        self.assertIn("unused 30 days", paths[str(old)])
+        self.assertIn(str(nm.parent), paths)
+        self.assertNotIn(str(picked / "new" / "target"), paths)
+        self.assertFalse([p for p in paths if "registry" in p])
+        self.assertEqual(len(items), 3, paths)
+
+    def test_list_then_delete_and_used_since(self):
+        picked = self.tmp / "work"
+        a = self.cargo_dir(picked / "a" / "target", days=30)
+        b = self.cargo_dir(picked / "b" / "target", days=30)
+        cc.do_builds_folder(str(picked))
+        self.assertIn("no list from the last hour", cc.do_builds_delete())
+        listed = cc.do_builds_list()
+        self.assertIn("2 leftover(s)", listed)
+        self.assertIn("Nothing is deleted yet", listed)
+        self.assertTrue(a.exists() and b.exists())
+        (b / "debug" / "app").write_bytes(b"rebuilt")  # b is built again after the list
+        self.age(b / "debug" / "app", 1)  # (tests run on a fixed clock: set the new time by hand)
+        out = cc.do_builds_delete()
+        self.assertIn("deleted 1", out)
+        self.assertIn("used since the list was made", out)
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
+        self.assertIn("no list from the last hour", cc.do_builds_delete())  # a list is used once
+
+    def test_plan_expires(self):
+        picked = self.tmp / "work"
+        a = self.cargo_dir(picked / "a" / "target", days=30)
+        cc.do_builds_folder(str(picked))
+        cc.do_builds_list()
+        os.environ["CLEANUP_CREW_NOW"] = str(self.t + cc.PLAN_TTL + 1)
+        self.assertIn("no list from the last hour", cc.do_builds_delete())
+        self.assertTrue(a.exists())
+
+    def test_busy_and_active_are_skipped(self):
+        import fcntl
+        picked = self.tmp / "work"
+        a = self.cargo_dir(picked / "a" / "target", days=30)
+        lock = a / "debug" / ".cargo-lock"
+        lock.write_text("")
+        self.age(a, 30)
+        self.cargo_dir(picked / "b" / "target", days=0)
+        cc.do_builds_folder(str(picked))
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            items, notes = cc.find_leftovers(cc.Config.load())
+        self.assertEqual(items, [])
+        self.assertTrue(any("building right now" in n for n in notes))
+        self.assertTrue(any("last 10 minutes" in n for n in notes))
+
+    def test_inside_a_cargo_folder_that_stays(self):
+        t = self.cargo_dir(self.proj / "target", days=1)
+        prof = t / "debug"
+        for sub in ("deps", "incremental", ".fingerprint"):
+            (prof / sub).mkdir(exist_ok=True)
+        old, new = "1111111111111111", "2222222222222222"
+        for h, days in ((old, 10), (new, 1)):
+            fp = prof / ".fingerprint" / f"serde-json-{h}"
+            fp.mkdir()
+            (fp / "dep").write_text("x")
+            (prof / "deps" / f"libserde_json-{h}.rlib").write_bytes(b"x" * 100)
+            self.age(fp, days)
+            self.age(prof / "deps" / f"libserde_json-{h}.rlib", days)
+        inc = prof / "incremental" / "app-abc"
+        inc.mkdir()
+        (inc / "s").write_text("x")
+        self.age(inc, 5)
+        cc.do_builds_folder(str(self.proj))  # a picked folder holding a project
+        items, _ = cc.find_leftovers(cc.Config.load())
+        paths = sorted(Path(i["path"]).name for i in items)
+        self.assertEqual(paths, ["app-abc", f"libserde_json-{old}.rlib", f"serde-json-{old}"])
+        # a picked folder that is itself a cargo folder is trimmed inside, never deleted whole
+        cc.do_builds_folder(str(self.proj), add=False)
+        self.age(t, 60)
+        cc.do_builds_folder(str(t))
+        items, _ = cc.find_leftovers(cc.Config.load())
+        self.assertNotIn(str(t), [i["path"] for i in items])
+        self.assertTrue(items)
+
+    def test_folder_command_and_config(self):
+        self.assertIn("full path", cc.do_builds_folder("relative/dir"))
+        self.assertIn("not / or your home", cc.do_builds_folder(str(self.home)))
+        self.assertIn("not / or your home", cc.do_builds_folder("/"))
+        self.assertIn("not a folder", cc.do_builds_folder(str(self.tmp / "nope")))
+        self.assertIn("picked", cc.do_builds_folder(str(self.proj)))
+        self.assertIn("after 30 unused days", cc.do_builds_days("30"))
+        self.assertIn("give a number", cc.do_builds_days("x"))
+        cfg = cc.Config.load()
+        self.assertEqual((cfg.build_folders, cfg.build_days), ([str(self.proj)], 30))
+        self.assertIn("taken off", cc.do_builds_folder(str(self.proj), add=False))
+        self.assertEqual(cc.Config.load().build_folders, [])
+
+    def test_never_deletes_unsafe_records(self):
+        # a hand-edited builds.json pointing at home or a source folder: never listed
+        data = {"version": 1, "projects": {str(self.tmp / "gone"): {
+            "tool": "cargo", "outputs": [str(self.home), str(self.proj), "/"]}}}
+        (self.home / ".local/share/cleanup-crew").mkdir(parents=True)
+        (self.home / ".local/share/cleanup-crew/builds.json").write_text(json.dumps(data))
+        items, _ = cc.find_leftovers(cc.Config.load())
+        self.assertEqual(items, [])
+
+    def test_slash_clean_builds_through_the_prompt_hook(self):
+        out = self.hook("prompt", prompt="/clean builds", session_id="s1", cwd=str(self.proj))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("no builds noted yet and no folder picked", out["reason"])
+
+    def test_install_adds_the_bash_hook(self):
+        cc.do_install()
+        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
+        matchers = [g.get("matcher") for g in hooks["PostToolUse"]]
+        self.assertEqual(sorted(matchers), ["Bash", "mcp__.*"])
+        cc.do_install()  # twice: still one of each
+        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
+        self.assertEqual(len(hooks["PostToolUse"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
