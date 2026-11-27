@@ -102,6 +102,16 @@ Subagent turns are left out. These are Claude Code's own counts, not an estimate
 That number is called **context cleared**, not "saved": how many more turns the old
 conversation would have had is unknown, and each of them would have sent it again.
 
+### noname's /clear
+
+noname starts a new `claude` process for its own `/clear` and stops the old one, so Claude Code
+never reports that `/clear`. When noname's clear-files is set to `move`, each session it moves to
+its clear folder (`<folder>/<date>_<id>/`) is counted instead, from the moved transcript, at the
+next prompt or session start. With noname on `off` or `delete` nothing is left to read, and
+`/clean stats` says those clears are not counted. The first look only remembers what is already in
+the folder: clears from before cleanupCrew watched are not counted. Folders older than 7 days are
+not looked at.
+
 ### The files of the session you leave
 
 Claude Code keeps every session on disk: the transcript `projects/<folder>/<id>.jsonl`, its tool
@@ -118,7 +128,7 @@ A moved or deleted session no longer shows in `/resume`. This saves disk space a
 The move runs in a separate process a moment after the `/clear`, so a slow or unplugged drive
 never holds up Claude Code. What it did is in `log.txt`. Only a real `/clear` triggers it, not
 quitting or `/exit`. Front ends that start a new `claude` process for their own `/clear` (such as
-noname, which has the same option built in) do not trigger it either.
+noname, which has the same option built in) do not trigger the move either; noname moves its own.
 
 ## Install
 
