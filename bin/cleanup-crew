@@ -167,6 +167,9 @@ class Config:
             raw = tomllib.loads(cls.path().read_text(encoding="utf-8"))
         except FileNotFoundError:
             return cls()
+        except tomllib.TOMLDecodeError as e:
+            # never fall back to defaults: an empty keep-list would remove the servers it keeps
+            raise ValueError(f"{cls.path()} is not valid TOML: {e}") from e
         usage = raw.get("usage", {})
         clear = raw.get("clear", {})
         builds = raw.get("builds", {})
@@ -209,9 +212,12 @@ class Config:
             "# Build files not built or read for this many days are left over.\n"
             f"days = {self.build_days}\n"
         )
+        # atomic, like write_json: a hook of another session must never read half a file
         p = self.path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
 
 
 # ---------------------------------------------------------------------------------- state
@@ -1933,7 +1939,11 @@ def _hook(event: str) -> int:
     if event == "prompt":
         m = CLEAN.match(str(data.get("prompt") or ""))
         if m:
-            text = handle_command((m.group(1) or "").split(), cwd, sid)
+            try:
+                text = handle_command((m.group(1) or "").split(), cwd, sid)
+            except Exception as e:  # noqa: BLE001 - say it here; never let /clean reach the model
+                log(f"/clean failed: {e.__class__.__name__}: {e}")
+                text = f"cleanupCrew: /clean failed ({e.__class__.__name__}: {e}). Nothing else was done; see {data_dir() / 'log.txt'}."
             # Blocking keeps the prompt from reaching the model: the report costs 0 tokens.
             print(json.dumps({"decision": "block", "reason": text}))
             return 0

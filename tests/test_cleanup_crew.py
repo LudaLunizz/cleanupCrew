@@ -356,6 +356,20 @@ class Hooks(Base):
         self.assertIsNone(self.state()["cycle"])
         self.assertNotIn("notes", self.state()["history"][-1]["end_reason"])
 
+    def test_a_failing_clean_command_is_still_answered_by_the_hook(self):
+        cfg = self.home / ".config/cleanup-crew/config.toml"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('keep = ["github"\n')  # broken TOML: the keep-list cannot be read
+        r = self.hook("prompt", prompt="/clean", session_id="s0")
+        self.assertEqual(r["decision"], "block")  # the prompt never reaches the model
+        self.assertIn("/clean failed", r["reason"])
+        self.assertIn("not valid TOML", r["reason"])
+        self.assertIn("github", self.claude_json()["mcpServers"])  # nothing removed with a lost keep-list
+        cfg.write_text('keep = ["github"]\n')
+        cc.do_keep(["notes"], True)
+        self.assertEqual(list(cfg.parent.glob(".*.tmp")), [])
+        self.assertEqual(cc.Config.load().keep, ["github", "notes"])
+
     def test_bad_hook_input_is_ignored(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "hook", "prompt"], input="not json",
                            capture_output=True, text=True, env=os.environ)
