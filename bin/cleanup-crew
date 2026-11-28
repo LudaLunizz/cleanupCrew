@@ -731,13 +731,14 @@ def restore_one(entry: dict) -> str:
 
 
 def fmt(n: int) -> str:
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    if n >= 10_000:
-        return f"{n / 1000:.0f}k"
-    if n >= 1000:
-        return f"{n / 1000:.1f}k"
-    return str(n)
+    """A token count for the reports: 950, 1.2k, 12k, 2.5M. A value that rounds up to the next
+    unit moves to it (999,600 is 1.0M, not 1000k; 9,990 is 10k, not 10.0k)."""
+    if n < 1000:
+        return str(n)
+    if n < 999_500:
+        k = n / 1000
+        return f"{k:.1f}k" if round(k, 1) < 10 else f"{round(k)}k"
+    return f"{n / 1_000_000:.1f}M"
 
 
 def end_cycle(state: dict, reason: str) -> None:
@@ -1442,11 +1443,13 @@ JS_BUILDS = {"install", "i", "ci", "add", "run", "build", "test", "exec", "x", "
 
 
 def gib(n: int) -> str:
-    if n >= 2**30:
+    """A size: kB, MB or GB, moving up a unit when the value rounds up to 1024 of the one below."""
+    n = max(n, 0)
+    if n >= 2**30 - 2**19:
         return f"{n / 2**30:.1f} GB"
-    if n >= 2**20:
+    if n >= 2**20 - 2**9:
         return f"{n / 2**20:.0f} MB"
-    return f"{max(n, 0) / 2**10:.0f} kB"
+    return f"{n / 2**10:.0f} kB"
 
 
 def _abs(p: str, cwd: str) -> str:
