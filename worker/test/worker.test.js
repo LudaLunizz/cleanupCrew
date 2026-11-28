@@ -230,6 +230,23 @@ test("rate limit answers 429 and stores nothing", async () => {
   assert.equal(count(env), 0);
 });
 
+test("a burst of GETs reads the totals once; a POST with new rows shows at once", async () => {
+  const env = { DB: fakeD1() };
+  let reads = 0;
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (/^\s*SELECT/i.test(sql) && !/WHERE id/.test(sql)) reads += 1;
+    return prepare(sql);
+  };
+  for (const p of ["/v1/stats", "/v1/badge/saved", "/v1/badge/sessions.svg", "/v1/stats"]) {
+    assert.equal((await get(p, env)).status, 200, p);
+  }
+  assert.equal(reads, 3); // STATS, CLEAR_STATS, INSTALLS: once
+  await post(body(rec({ tokens: 1000, full_tokens: 9000 })), env);
+  assert.equal((await (await get("/v1/stats", env)).json()).sessions, 1);
+  assert.equal(reads, 6);
+});
+
 test("stats are totals only", async () => {
   const env = { DB: fakeD1() };
   let res = await get("/v1/stats", env);
