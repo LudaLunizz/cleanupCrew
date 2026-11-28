@@ -908,6 +908,10 @@ class Builds(Base):
         self.assertEqual(tools("cd sub && cargo build --release"), [("cargo", f"{cwd}/sub")])
         self.assertEqual(tools("rtk bypass cargo clippy -- -D warnings"), [("cargo", cwd)])
         self.assertEqual(tools("timeout 60 cargo +nightly test"), [("cargo", cwd)])
+        home = str(self.home)
+        self.assertEqual(tools('cd "$HOME/p q" && cargo build'), [("cargo", f"{home}/p q")])
+        self.assertEqual(tools("cd ${HOME}/x; cargo test"), [("cargo", f"{home}/x")])
+        self.assertEqual(tools("cd $WORK/x && cargo build"), [])  # not known: nothing noted
         b = cc.build_commands("CARGO_TARGET_DIR=/tmp/t cargo b", cwd)[0]
         self.assertEqual(b["env"], {"CARGO_TARGET_DIR": "/tmp/t"})
         self.assertEqual(tools("npm ci; yarn; ./gradlew assembleDebug | tail; zig build"),

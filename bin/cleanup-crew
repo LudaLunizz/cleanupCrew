@@ -1440,6 +1440,13 @@ def _abs(p: str, cwd: str) -> str:
     return os.path.normpath(os.path.join(cwd, os.path.expanduser(p)))
 
 
+def _cd_target(p: str) -> str | None:
+    """A cd argument as the shell sees it: $HOME and ${HOME} expanded (shlex leaves them); None
+    when another variable is left, because then the folder is not known."""
+    p = re.sub(r"\$(?:\{HOME\}|HOME(?![A-Za-z0-9_]))", lambda _: str(home()), p)
+    return None if "$" in p or "`" in p else p
+
+
 def build_commands(command: str, cwd: str) -> list[dict]:
     """The builds in one Bash command: [{tool, cwd, args, env}]. `cd X && cargo build` is followed;
     anything that does not parse is skipped (a missed build only means a later folder scan finds it)."""
@@ -1463,12 +1470,12 @@ def build_commands(command: str, cwd: str) -> list[dict]:
                 env[k] = v
         if not words:
             continue
-        if words[0] == "cd":
+        if words[0] in ("cd", "pushd"):
             if len(words) > 1 and words[1] != "-":
-                cwd = _abs(words[1], cwd)
-            continue
-        if words[0] in ("pushd",) and len(words) > 1:
-            cwd = _abs(words[1], cwd)
+                target = _cd_target(words[1])
+                if target is None:
+                    break  # where the rest runs is not known: note nothing from here on
+                cwd = _abs(target, cwd)
             continue
         tool = os.path.basename(words[0])
         args = words[1:]
