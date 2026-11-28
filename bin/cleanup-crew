@@ -1439,6 +1439,13 @@ SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
 WRAPPERS = {"time", "nice", "nohup", "env", "command", "exec", "sudo", "rtk", "ionice", "chrt"}
 CARGO_BUILDS = {"build", "b", "test", "t", "run", "r", "check", "c", "clippy", "bench", "doc", "rustc",
                 "nextest", "llvm-cov", "tarpaulin", "miri"}
+# options before the subcommand that take the next word as their value (`cargo --color always build`,
+# `npm --prefix app install`, `pnpm -C app install`): that word is not the subcommand
+VALUE_OPTS = {
+    "cargo": {"--color", "--config", "-Z"},
+    **{t: {"--prefix", "--dir", "-C", "--cwd", "--workspace", "-w", "--filter", "-F"}
+       for t in ("npm", "pnpm", "yarn", "bun")},
+}
 JS_BUILDS = {"install", "i", "ci", "add", "run", "build", "test", "exec", "x", "dlx", "rebuild"}
 
 
@@ -1461,6 +1468,21 @@ def _cd_target(p: str) -> str | None:
     when another variable is left, because then the folder is not known."""
     p = re.sub(r"\$(?:\{HOME\}|HOME(?![A-Za-z0-9_]))", lambda _: str(home()), p)
     return None if "$" in p or "`" in p else p
+
+
+def _subcommand(tool: str, args: list[str]) -> str:
+    """The first word that is not an option or the value of one (`+nightly` too)."""
+    skip = VALUE_OPTS.get(tool, set())
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in skip:
+            i += 2
+        elif a.startswith(("-", "+")):
+            i += 1
+        else:
+            return a
+    return ""
 
 
 def build_commands(command: str, cwd: str) -> list[dict]:
@@ -1499,7 +1521,7 @@ def build_commands(command: str, cwd: str) -> list[dict]:
             tool = "gradle"
         if tool not in ("cargo", "npm", "pnpm", "yarn", "bun", "gradle", "zig", "cmake"):
             continue
-        sub = next((a for a in args if not a.startswith(("-", "+"))), "")
+        sub = _subcommand(tool, args)
         if tool == "cargo" and sub not in CARGO_BUILDS:
             continue
         if tool in ("npm", "pnpm", "bun") and sub not in JS_BUILDS:

@@ -951,6 +951,13 @@ class Builds(Base):
         self.assertEqual(tools("npm ci; yarn; ./gradlew assembleDebug | tail; zig build"),
                          [("npm", cwd), ("yarn", cwd), ("gradle", cwd), ("zig", cwd)])
         self.assertEqual(tools("cmake --build build -j8"), [("cmake", cwd)])
+        # options before the subcommand do not hide the build
+        self.assertEqual(tools("cargo --color always build"), [("cargo", cwd)])
+        self.assertEqual(tools("cargo -Z unstable-options --config x=y test"), [("cargo", cwd)])
+        self.assertEqual(tools("npm --prefix app install"), [("npm", cwd)])
+        self.assertEqual(tools("pnpm -C app run build"), [("pnpm", cwd)])
+        self.assertEqual(tools("yarn --cwd app install"), [("yarn", cwd)])
+        self.assertEqual(tools("cargo --color always fmt"), [])
         for none in ("git status", "cargo fmt", "cargo --version", "echo cargo build", "npm view x",
                      "zig fmt .", "cmake --version", "grep cargo Cargo.toml", "ls 'unclosed"):
             self.assertEqual(tools(none), [], none)
