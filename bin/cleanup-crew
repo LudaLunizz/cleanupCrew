@@ -1261,10 +1261,23 @@ def install_id() -> str:
     return v
 
 
+# The Worker's limits (worker/src/validate.js). A value above one makes it refuse the whole
+# request, so the records are capped to them before they go out (as /clear records are).
+RECORD_MAX = {"servers": 200, "tools": 5000, "tokens": 500_000, "full_tokens": 2_000_000}
+
+
 def payload(records: list[dict]) -> dict:
     keys = ("seq", "day", "cycle", "servers", "tools", "tokens", "full_tokens", "basis", "exact")
     iid = install_id()
-    return {"schema": 1, "sessions": [{"v": 1, "id": iid, **{k: r[k] for k in keys}} for r in records]}
+    out = []
+    for r in records:
+        rec = {"v": 1, "id": iid, **{k: r[k] for k in keys}}
+        for k, cap in RECORD_MAX.items():
+            rec[k] = max(0, min(int(rec[k]), cap))
+        rec["servers"] = max(rec["servers"], 1)
+        rec["tokens"] = min(rec["tokens"], rec["full_tokens"])
+        out.append(rec)
+    return {"schema": 1, "sessions": out}
 
 
 def clears_payload(records: list[dict]) -> dict:
@@ -1278,8 +1291,21 @@ def _post(url: str, body: dict) -> dict:
         url, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "User-Agent": f"cleanup-crew/{VERSION}"}, method="POST",
     )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read() or b"{}")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        with e:
+            if e.code != 400:
+                raise
+            try:  # a refusal: the Worker says why, e.g. "record 3: bad day"
+                reply = json.loads(e.read() or b"{}")
+            except (json.JSONDecodeError, OSError):
+                raise e from None
+        return reply if isinstance(reply, dict) else {"ok": False, "error": "HTTP 400"}
+
+
+REFUSED_RECORD = re.compile(r"^record (\d+): (.*)$")
 
 
 def do_send(dry_run: bool = False, quiet: bool = False) -> str:
@@ -1299,10 +1325,33 @@ def do_send(dry_run: bool = False, quiet: bool = False) -> str:
     out = []
     for batch, path, body in batches:
         what = "session" if path == "/v1/usage" else "/clear"
-        try:
-            reply = _post(cfg.url.rstrip("/") + path, body)
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
-            out.append(f"cleanupCrew: sending {what} records failed ({e}); kept for next time.")
+        make = payload if path == "/v1/usage" else clears_payload
+        dropped = []
+        for _ in range(10):
+            try:
+                reply = _post(cfg.url.rstrip("/") + path, body)
+            except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+                reply = {"ok": False, "failed": str(e)}
+                break
+            m = REFUSED_RECORD.match(str(reply.get("error") or ""))
+            if reply.get("ok") or not m or int(m.group(1)) >= len(batch):
+                break
+            # one record the Worker will never take (a day out of its window, say) would block
+            # the whole queue for good: drop that one, send the rest again
+            bad = batch.pop(int(m.group(1)))
+            dropped.append(bad["seq"])
+            log(f"send: the server refused {what} record {bad['seq']} ({m.group(2)}); dropped")
+            if not batch:
+                break
+            body = make(batch)
+        if dropped:
+            with locked_state() as state:
+                state["queue"] = [r for r in state["queue"] if r["seq"] not in dropped]
+            out.append(f"cleanupCrew: the server refused {len(dropped)} {what} record(s); dropped them.")
+        if not batch:
+            continue
+        if "failed" in reply:
+            out.append(f"cleanupCrew: sending {what} records failed ({reply['failed']}); kept for next time.")
             continue
         if not reply.get("ok"):
             out.append(f"cleanupCrew: the server refused the {what} records: {reply.get('error')}")
