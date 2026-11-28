@@ -334,6 +334,28 @@ class Hooks(Base):
         self.hook("tool-use", session_id="s1", tool_name="mcp__cad-live__draw")
         self.assertIsNotNone(self.state()["cycle"])
 
+    def test_server_that_could_not_be_removed_does_not_end_the_cycle(self):
+        # `claude mcp remove` fails for notes: it stays configured, but it never went away
+        real = os.environ["CLEANUP_CREW_CLAUDE"]
+        wrap = self.tmp / "claude-fails-notes"
+        wrap.write_text(f'#!/bin/sh\ncase "$*" in *remove*notes*) echo nope >&2; exit 1;; esac\nexec \'{real}\' "$@"\n')
+        wrap.chmod(0o755)
+        os.environ["CLEANUP_CREW_CLAUDE"] = str(wrap)
+        r = self.hook("prompt", prompt="/clean", session_id="s0")
+        self.assertIn("Not removed:", r["reason"])
+        self.assertIn("notes", self.claude_json()["mcpServers"])
+        self.hook("session-start", session_id="s1", source="startup")
+        self.assertIsNotNone(self.state()["cycle"])
+        self.hook("tool-use", session_id="s1", tool_name="mcp__notes__read")
+        self.assertIsNotNone(self.state()["cycle"])
+        # a server that was removed and comes back still ends it
+        cj = self.claude_json()
+        cj["mcpServers"]["github"] = stdio(4)
+        self.write_claude_json(cj)
+        self.hook("session-start", session_id="s2", source="startup")
+        self.assertIsNone(self.state()["cycle"])
+        self.assertNotIn("notes", self.state()["history"][-1]["end_reason"])
+
     def test_bad_hook_input_is_ignored(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "hook", "prompt"], input="not json",
                            capture_output=True, text=True, env=os.environ)

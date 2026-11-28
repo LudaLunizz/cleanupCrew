@@ -1117,6 +1117,8 @@ def do_clean(cwd: str, session_id: str = "", dry_run: bool = False) -> str:
             "basis": basis, "servers": [s.name for s, _, _, _ in removed],
             "tools": sum(c.tools for _, c, _, _ in removed), "backup": str(backup),
             "unmeasured": [s.name for s, c, _, _ in removed if not c.measured],
+            # never removed, so still loading: seeing them is not MCP coming back
+            "left": [{"name": s.name, "scope": s.scope, "project": s.project} for s, _, _, _ in failed],
             "sessions": [], "saved": 0, "ended": None, "end_reason": None,
         }
         cyc = state["cycle"]
@@ -1941,9 +1943,11 @@ def _hook(event: str) -> int:
         return 0
     if event == "session-start":
         keep = Config.load().keep
-        back = sorted({s.name for s in find_servers() if s.name not in keep and applies_to(s, cwd)})
+        servers = [s for s in find_servers() if s.name not in keep and applies_to(s, cwd)]
         with locked_state() as state:
             scan_noname_clears(state)
+            left = {(e["name"], e["scope"], e.get("project")) for e in (state["cycle"] or {}).get("left", [])}
+            back = sorted({s.name for s in servers if (s.name, s.scope, s.project) not in left})
             if back and state["cycle"]:
                 end_cycle(state, f"MCP server(s) back: {', '.join(back)}")
         send_in_background()
@@ -1975,7 +1979,8 @@ def _hook(event: str) -> int:
             server = name[5:].split("__", 1)[0]
             if not protected_tool(server, Config.load().keep):
                 with locked_state() as state:
-                    if state["cycle"]:
+                    left = {norm(e["name"]) for e in (state["cycle"] or {}).get("left", [])}
+                    if state["cycle"] and server not in left:
                         uncount_session(state, sid)
                         end_cycle(state, f"MCP tool used: {name}")
         return 0
