@@ -105,10 +105,18 @@ npx wrangler d1 execute cleanup-crew-usage --remote --command \
   "SELECT day, COUNT(DISTINCT id) AS installs, COUNT(*) AS sessions, SUM(tokens) AS tokens FROM sessions GROUP BY day ORDER BY day DESC LIMIT 14"
 ```
 
-Delete one install's data on request: `DELETE FROM sessions WHERE id = '<their id>'`.
+Delete one install's data on request. The id is in both tables (sessions and /clear records),
+so delete from both:
+
+```sh
+npx wrangler d1 execute cleanup-crew-usage --remote --command \
+  "DELETE FROM sessions WHERE id = '<their id>'; DELETE FROM clears WHERE id = '<their id>'"
+```
+
+The totals are kept for up to 5 minutes per Worker instance, so the badges show it after that.
 
 Rate limit: `wrangler.toml` binds Cloudflare's rate limiter as `RATE`, 30 posts a minute
-per IP and Cloudflare location (the count is approximate). A refused post gets 429, and
+per IP to `/v1/usage` and `/v1/clears` together and Cloudflare location (the count is approximate). A refused post gets 429, and
 the client keeps its queue for the next send. Copy the `[[ratelimits]]` block into your
 own deploy config too; without the binding the Worker runs without a limit.
 

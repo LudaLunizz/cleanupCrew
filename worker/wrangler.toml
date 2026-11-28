@@ -12,7 +12,7 @@ binding = "DB"
 database_name = "cleanup-crew-usage"
 database_id = "REPLACE-WITH-THE-ID-wrangler-d1-create-PRINTS"
 
-# Rate limit per client: 30 posts a minute to /v1/usage, counted per Cloudflare location (the
+# Rate limit per client: 30 posts a minute to /v1/usage and /v1/clears together, counted per Cloudflare location (the
 # IP is only the limiter's key, never stored). Needs wrangler 4.36+; period is 10 or 60. A
 # client that is refused gets 429 and keeps its queue for the next send.
 [[ratelimits]]
