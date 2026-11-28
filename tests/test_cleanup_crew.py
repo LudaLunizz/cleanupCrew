@@ -414,6 +414,55 @@ class Usage(Base):
         r = subprocess.run([node, "--input-type=module", "-e", check], capture_output=True, text=True)
         self.assertEqual(r.stdout.strip(), '"ok"', r.stderr)
 
+    def test_values_over_the_worker_limits_are_capped(self):
+        rec = {"seq": 1, "day": "2027-01-15", "cycle": 1, "servers": 3, "tools": 9000, "tokens": 900_000,
+               "full_tokens": 3_000_000, "basis": "full", "exact": 0}
+        out = cc.payload([rec])["sessions"][0]
+        self.assertEqual((out["tools"], out["tokens"], out["full_tokens"]), (5000, 500_000, 2_000_000))
+
+    def test_a_refused_record_is_dropped_and_the_rest_still_goes(self):
+        got = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                got.append([r["seq"] for r in body["sessions"]])
+                bad = [i for i, r in enumerate(body["sessions"]) if r["day"] < "2027-01-01"]
+                code, reply = (400, {"ok": False, "error": f"record {bad[0]}: bad day"}) if bad else \
+                    (200, {"ok": True, "new": len(body["sessions"])})
+                data = json.dumps(reply).encode()
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        cfg = cc.Config.load()
+        cfg.share, cfg.url = True, f"http://127.0.0.1:{srv.server_address[1]}"
+        cfg.save()
+        base = {"cycle": 1, "servers": 1, "tools": 1, "tokens": 5, "full_tokens": 9, "basis": "full",
+                "exact": 0, "ended": True, "at": cc.now(), "sid": "x"}
+        with cc.locked_state() as st:
+            st["queue"] = [{**base, "seq": 1, "day": "2027-01-15"}, {**base, "seq": 2, "day": "2026-02-01"},
+                           {**base, "seq": 3, "day": "2027-01-15"}]
+        out = cc.do_send()
+        self.assertIn("refused 1 session record(s); dropped", out)
+        self.assertIn("sent 2 session record(s)", out)
+        self.assertEqual(got, [[1, 2, 3], [1, 3]])
+        self.assertEqual(self.state()["queue"], [])
+        srv.shutdown()
+        srv.server_close()
+        # a server that is down keeps everything for next time
+        with cc.locked_state() as st:
+            st["queue"] = [{**base, "seq": 4, "day": "2027-01-15"}]
+        self.assertIn("kept for next time", cc.do_send())
+        self.assertEqual(len(self.state()["queue"]), 1)
+
     def test_send_off_by_default(self):
         self.hook("prompt", prompt="/clean", session_id="s0")
         self.hook("prompt", prompt="hi", session_id="s1")
