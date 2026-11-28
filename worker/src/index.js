@@ -176,10 +176,25 @@ async function receive(request, env, kind) {
     const results = await env.DB.batch(statements.slice(i, i + CHUNK));
     for (const res of results) added += res.meta?.changes ?? 0;
   }
+  if (added) kept = null; // this isolate shows the new rows at once
   return json({ ok: true, received: rows.length, new: added, capped }, 200, { "cache-control": "no-store" });
 }
 
+// Every GET (stats and 6 badges) needs the totals, three full-table scans. Kept per isolate for
+// CACHE_SECONDS, so a burst of badge hits costs one read, not one per hit: the D1 read quota is
+// shared with the POSTs. (The Cache API does nothing on workers.dev, so it is kept in memory.)
+let kept = null; // { at, env, db, value }
+
 async function totals(env) {
+  const at = Date.now();
+  const same = kept && (kept.env === env || kept.db === env.DB); // one database: one set of totals
+  if (same && at - kept.at < CACHE_SECONDS * 1000) return kept.value;
+  const value = await readTotals(env);
+  kept = { at, env, db: env.DB, value };
+  return value;
+}
+
+async function readTotals(env) {
   const row = await env.DB.prepare(STATS).first();
   const cl = await env.DB.prepare(CLEAR_STATS).first();
   const all = await env.DB.prepare(INSTALLS).first();
