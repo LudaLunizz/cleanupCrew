@@ -72,7 +72,8 @@ The same commands work in a terminal: `cleanup-crew stats`, `cleanup-crew clean 
   - a session calls an MCP tool of a server that is not on the keep-list. That session does not
     count.
 - Calling a tool of an Anthropic connector, a plugin, or a keep-listed server does **not** end the
-  cycle. Those servers were never removed, so nothing came back.
+  cycle. Those servers were never removed, so nothing came back. The same goes for a server
+  `/clean` could not remove (it says "Not removed"): it was never gone.
 - The next `/clean` starts a new cycle at 0. `/clean stats` keeps the earlier cycles.
 
 ### What one session costs
@@ -155,7 +156,8 @@ caches. cleanupCrew follows the builds so it knows what can go.
 Left over is:
 
 - a build folder whose project folder is gone (only if the folder above it is still there, so a
-  drive that is not mounted does not count as gone);
+  drive that is not mounted does not count as gone). A folder several projects build into (one
+  `CARGO_TARGET_DIR` for all) counts only when all of them are gone;
 - a build folder with no file built or read for 14 days (`/clean builds days N`);
 - inside a cargo folder that stays: `incremental/` data unused for 2 days, and older copies of a
   crate (the newest copy always stays) unused for 3 days.
@@ -163,8 +165,9 @@ Left over is:
 `/clean builds` only lists. It shows the biggest ones, the total, and saves the list.
 `/clean builds delete` deletes that list, and only within an hour. It checks each entry again
 first and skips anything used since the list was made, anything a running cargo build has
-locked, and anything written in the last 10 minutes. `/`, your home folder and the Claude folder
-are never deleted. What was deleted is written to `log.txt`. Build files are rebuilt by the next
+locked, and anything written in the last 10 minutes. `/`, your home folder, the Claude folder
+and any folder with `.git` in it are never deleted; a folder with `CMakeLists.txt` is a source
+folder (an in-source cmake build), not a build folder. What was deleted is written to `log.txt`. Build files are rebuilt by the next
 build, so the worst case is a slower build.
 
 ## Install
@@ -222,7 +225,9 @@ Records are sent at the start of a later session, after their own session has en
 background process, so Claude Code never waits for it. That send runs at most **once a day**; the
 records in between wait in `state.json` and go together. To send at every session start instead,
 set `every = "change"` under `[usage]` in `config.toml`. `/clean send` always sends at once. `cleanup-crew send --dry-run` prints the
-exact body.
+exact body. Numbers above the Worker's limits are capped before they go out. A record the
+Worker refuses (it says which one) is dropped and written to `log.txt`, and the rest are sent;
+records older than 30 days are dropped too, because the Worker no longer takes them.
 
 ## Development
 
