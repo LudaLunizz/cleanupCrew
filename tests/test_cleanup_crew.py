@@ -435,7 +435,7 @@ class Usage(Base):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 got.append([r["seq"] for r in body["sessions"]])
-                bad = [i for i, r in enumerate(body["sessions"]) if r["day"] < "2027-01-01"]
+                bad = [i for i, r in enumerate(body["sessions"]) if r["seq"] == 2]
                 code, reply = (400, {"ok": False, "error": f"record {bad[0]}: bad day"}) if bad else \
                     (200, {"ok": True, "new": len(body["sessions"])})
                 data = json.dumps(reply).encode()
@@ -453,7 +453,7 @@ class Usage(Base):
         base = {"cycle": 1, "servers": 1, "tools": 1, "tokens": 5, "full_tokens": 9, "basis": "full",
                 "exact": 0, "ended": True, "at": cc.now(), "sid": "x"}
         with cc.locked_state() as st:
-            st["queue"] = [{**base, "seq": 1, "day": "2027-01-15"}, {**base, "seq": 2, "day": "2026-02-01"},
+            st["queue"] = [{**base, "seq": 1, "day": "2027-01-15"}, {**base, "seq": 2, "day": "2027-01-14"},
                            {**base, "seq": 3, "day": "2027-01-15"}]
         out = cc.do_send()
         self.assertIn("refused 1 session record(s); dropped", out)
@@ -467,6 +467,11 @@ class Usage(Base):
             st["queue"] = [{**base, "seq": 4, "day": "2027-01-15"}]
         self.assertIn("kept for next time", cc.do_send())
         self.assertEqual(len(self.state()["queue"]), 1)
+        # records older than the Worker's window are dropped before they go out
+        with cc.locked_state() as st:
+            st["queue"] = [{**base, "seq": 5, "day": "2026-11-01"}]
+        self.assertIn("nothing to send", cc.do_send())
+        self.assertEqual(self.state()["queue"], [])
 
     def test_send_off_by_default(self):
         self.hook("prompt", prompt="/clean", session_id="s0")

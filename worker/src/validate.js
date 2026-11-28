@@ -25,6 +25,9 @@ const FULL_TOKENS_MAX = 2_000_000;
 const BASES = ["deferred", "full"];
 const DAY_FIRST = Date.UTC(2026, 0, 1);
 const DAY_SLACK = 86_400_000; // today + 1 (UTC): clocks and time zones
+// The day cap counts per record day, so without a window one id could fill 200 a day for every
+// day since DAY_FIRST in one go. The client drops records older than this before it sends.
+export const DAY_BACK = 30;
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isInt = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -38,7 +41,7 @@ function validDay(s, now) {
   const t = Date.parse(`${s}T00:00:00Z`);
   if (Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== s) return false;
   const today = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
-  return t >= DAY_FIRST && t <= today + DAY_SLACK;
+  return t >= Math.max(DAY_FIRST, today - DAY_BACK * 86_400_000) && t <= today + DAY_SLACK;
 }
 
 /** One record -> error text, or null when it is fine. */

@@ -95,7 +95,7 @@ const get = (path, env) => worker.fetch(new Request("https://x.test" + path), en
 test("a good record is accepted", () => {
   assert.equal(recordError(record(), NOW), null);
   assert.equal(recordError(record({ basis: "full", exact: 0, tools: 0, tokens: 0, full_tokens: 0 }), NOW), null);
-  assert.equal(recordError(record({ day: "2026-01-01" }), NOW), null);
+  assert.equal(recordError(record({ day: "2026-10-26" }), NOW), null); // today - DAY_BACK
   assert.equal(recordError(record({ day: "2026-11-26" }), NOW), null); // today + 1
   const { rows, error } = parsePayload({ schema: 1, sessions: [record()] }, NOW);
   assert.equal(error, undefined);
@@ -109,7 +109,7 @@ test("every field out of shape or range is refused", () => {
     v: [0, 2, "1", null],
     id: ["7D75B3C23F2E4970", "7d75b3c23f2e497", "7d75b3c23f2e49701", "not-an-id-at-all", 1234567890123456, null],
     seq: [0, -1, 1.5, "3", null, 1_000_000_001],
-    day: ["2026-13-40", "2026-02-30", "2025-12-31", "2026-11-27", "2027-06-01", "26-11-25", "2026-11-25T00:00:00Z", 20261125, null],
+    day: ["2026-13-40", "2026-02-30", "2025-12-31", "2026-10-25", "2026-01-01", "2026-11-27", "2027-06-01", "26-11-25", "2026-11-25T00:00:00Z", 20261125, null],
     cycle: [0, -1, 1.5, "1", 1_000_001],
     servers: [0, -1, 201, 2.5, "3"],
     tools: [-1, 5001, 1.5, "42"],
@@ -314,6 +314,7 @@ test("a good /clear record is accepted; anything else is refused", () => {
     [{ id: "ABC" }, "bad id"],
     [{ seq: 0 }, "bad seq"],
     [{ day: "2025-12-31" }, "bad day"],
+    [{ day: "2026-10-25" }, "bad day"], // older than DAY_BACK days: would get around the day cap
     [{ tokens: 0 }, "bad tokens"],
     [{ tokens: CLEAR_TOKENS_MAX + 1 }, "bad tokens"],
     [{ tokens: 1.5 }, "bad tokens"],
