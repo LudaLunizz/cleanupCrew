@@ -963,6 +963,24 @@ class Builds(Base):
         self.assertFalse([p for p in paths if "registry" in p])
         self.assertEqual(len(items), 3, paths)
 
+    def test_in_source_cmake_build_is_not_a_build_folder(self):
+        picked = self.tmp / "work"
+        src = picked / "lib"
+        src.mkdir(parents=True)
+        for n in ("CMakeLists.txt", "CMakeCache.txt", "main.c"):
+            (src / n).write_text("x")
+        out = picked / "app" / "build"  # an out-of-source build is still one
+        out.mkdir(parents=True)
+        (out / "CMakeCache.txt").write_text("x")
+        repo = picked / "tool" / "build"  # a repo that happens to look like one: never
+        (repo / ".git").mkdir(parents=True)
+        (repo / "CMakeCache.txt").write_text("x")
+        self.age(picked, 60)
+        cc.track_builds("cmake --build .", str(src))  # `cmake --build .` inside the source folder
+        cc.do_builds_folder(str(picked))
+        items, _ = cc.find_leftovers(cc.Config.load())
+        self.assertEqual([i["path"] for i in items], [str(out)])
+
     def test_list_then_delete_and_used_since(self):
         picked = self.tmp / "work"
         a = self.cargo_dir(picked / "a" / "target", days=30)

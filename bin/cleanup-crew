@@ -1652,7 +1652,9 @@ def build_kind(p: Path) -> str | None:
     if name == ".gradle" and any((p.parent / f).exists() for f in ("settings.gradle", "settings.gradle.kts",
                                                                      "build.gradle", "build.gradle.kts")):
         return "gradle"
-    if (p / "CMakeCache.txt").exists():
+    # an in-source build (`cmake .`) puts CMakeCache.txt next to CMakeLists.txt: that folder is
+    # the source, not a build folder
+    if (p / "CMakeCache.txt").exists() and not (p / "CMakeLists.txt").exists():
         return "cmake"
     return None
 
@@ -1665,7 +1667,7 @@ def unsafe_target(p: Path) -> bool:
         return True
     h = home().resolve()
     return (r == Path(r.anchor) or r == h or h.is_relative_to(r) or r == claude_dir().resolve()
-            or len(r.parts) < 3 or p.is_symlink())
+            or len(r.parts) < 3 or p.is_symlink() or (r / ".git").exists())  # a repo is never a build folder
 
 
 def scan_folder(base: Path) -> list[Path]:
