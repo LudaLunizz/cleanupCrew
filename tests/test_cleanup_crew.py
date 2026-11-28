@@ -888,6 +888,12 @@ class Misc(unittest.TestCase):
     def test_fmt(self):
         self.assertEqual([cc.fmt(x) for x in (5, 1234, 12345, 2_500_000)], ["5", "1.2k", "12k", "2.5M"])
 
+    def test_fmt_and_gib_move_up_a_unit_when_they_round_up(self):
+        self.assertEqual([cc.fmt(x) for x in (999, 9_949, 9_990, 10_000, 999_499, 999_500, 999_999)],
+                         ["999", "9.9k", "10k", "10k", "999k", "1.0M", "1.0M"])
+        self.assertEqual([cc.gib(x) for x in (0, 1024, 2**20 - 1, 2**20, 2**30 - 1, 2**30, 3 * 2**30)],
+                         ["0 kB", "1 kB", "1 MB", "1 MB", "1.0 GB", "1.0 GB", "3.0 GB"])
+
 
 class Builds(Base):
     """Leftover build files: the Bash hook notes builds, /clean builds lists, delete deletes."""
