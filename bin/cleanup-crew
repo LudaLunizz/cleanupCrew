@@ -76,6 +76,7 @@ CHARS_PER_TOKEN = 3.0
 CONTEXT_TOKENS = 200_000  # for ENABLE_TOOL_SEARCH=auto:N (N percent of the context window)
 MEASURE_TIMEOUT = 30.0  # seconds per server
 DAY_RECORDS_MAX = 200  # the Worker keeps at most this many sessions per install per day
+DAY_BACK = 30  # the Worker refuses records of days longer ago than this (worker/src/validate.js)
 SEND_AFTER = 24 * 3600  # a record of a session that never ended is sent after a day
 SEND_EVERY = 24 * 3600  # with [usage] every = "day": the background send runs at most this often
 SEND_MODES = ("day", "change")
@@ -1316,8 +1317,14 @@ REFUSED_RECORD = re.compile(r"^record (\d+): (.*)$")
 
 def do_send(dry_run: bool = False, quiet: bool = False) -> str:
     cfg = Config.load()
+    oldest = (dt.date.fromtimestamp(now()) - dt.timedelta(days=DAY_BACK - 1)).isoformat()  # a day of slack
     with locked_state() as state:
-        ready = [r for r in state["queue"] if r["ended"] or now() - r["at"] > SEND_AFTER]
+        if not dry_run:
+            stale = [r for r in state["queue"] if r["day"] < oldest]
+            if stale:  # never accepted any more: they would only be refused
+                state["queue"] = [r for r in state["queue"] if r["day"] >= oldest]
+                log(f"send: dropped {len(stale)} record(s) older than {DAY_BACK} days (the server refuses them)")
+        ready = [r for r in state["queue"] if (r["ended"] or now() - r["at"] > SEND_AFTER) and r["day"] >= oldest]
     sessions = [r for r in ready if r.get("kind", "session") == "session" and r["servers"] >= 1][:200]
     clears = [r for r in ready if r.get("kind") == "clear" and 0 < r["tokens"] <= CLEAR_TOKENS_MAX][:200]
     batches = [(b, path, body) for b, path, body in (

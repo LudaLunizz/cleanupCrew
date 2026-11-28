@@ -22,7 +22,8 @@ servers counts as one saved session. The client sends one record per counted ses
 
 - `id`: random install id, 16 lowercase hex characters.
 - `seq`: the record's number in the user's local log (1 to 10^9), unique per install.
-- `day`: the day of the session, from 2026-01-01 to tomorrow (UTC).
+- `day`: the day of the session, from 30 days ago to tomorrow (UTC). The day cap below counts
+  per `day`, so older days are refused: they would let one install get around it.
 - `cycle`: which `/clean` of this install the saving comes from (1 to 10^6).
 - `servers`: MCP servers removed in that cycle (1 to 200); `tools`: their tools (0 to 5000).
 - `tokens`: tokens saved in this session, what Claude Code would really have loaded (0 to 500,000).
