@@ -702,6 +702,22 @@ class Clear(Base):
         self.assertTrue((base / "projects/-home-a/memory/MEMORY.md").is_file())
         self.assertTrue((base / "plans/keep.md").is_file())
 
+    def test_move_to_another_drive_keeps_links(self):
+        src, dst = self.tmp / "a", self.tmp / "b"
+        src.mkdir()
+        (src / "link").symlink_to("/somewhere/else")
+        real = os.rename
+
+        def cross_device(a, b):
+            raise OSError(18, "Invalid cross-device link")
+        os.rename = cross_device
+        try:
+            cc._mv(src / "link", dst / "link")
+        finally:
+            os.rename = real
+        self.assertFalse((src / "link").is_symlink())
+        self.assertEqual(os.readlink(dst / "link"), "/somewhere/else")
+
     def test_delete(self):
         self.session()
         self.assertIn("deleted 6 items", cc.sweep(SID, "delete", self.tmp / "unused"))

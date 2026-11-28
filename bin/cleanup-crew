@@ -995,9 +995,13 @@ def _mv(src: Path, dst: Path) -> None:
         return
     except OSError:
         pass
-    if src.is_dir() and not src.is_symlink():
+    if src.is_symlink():  # the link itself goes along, not what it points to
+        with contextlib.suppress(FileNotFoundError):
+            dst.unlink()
+        os.symlink(os.readlink(src), dst)
+    elif src.is_dir():
         shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
-    elif not src.is_symlink():
+    else:
         shutil.copy2(src, dst)
     _rm(src)
 
