@@ -136,8 +136,14 @@ def read_json(path: Path, default):
         return default
 
 
+def _real(path: Path) -> Path:
+    return path.resolve() if path.is_symlink() else path
+
+
 def write_json(path: Path, data) -> None:
-    """Write atomically: a crash never leaves half a file."""
+    """Write atomically: a crash never leaves half a file. A symlink (a dotfiles manager's
+    ~/.claude/settings.json, say) stays a symlink: its target is replaced, not the link."""
+    path = _real(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -214,7 +220,7 @@ class Config:
             f"days = {self.build_days}\n"
         )
         # atomic, like write_json: a hook of another session must never read half a file
-        p = self.path()
+        p = _real(self.path())
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
         tmp.write_text(text, encoding="utf-8")
