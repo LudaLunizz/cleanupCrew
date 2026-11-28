@@ -898,6 +898,26 @@ class Install(Base):
         self.assertFalse((self.home / ".claude/commands/clean.md").exists())
 
 
+class Symlinks(Base):
+    def test_install_and_config_keep_a_symlinked_file_a_symlink(self):
+        real = self.tmp / "dotfiles"
+        real.mkdir()
+        (real / "settings.json").write_text(json.dumps({"x": 1}))
+        (self.home / ".claude/settings.json").symlink_to(real / "settings.json")
+        cc.do_install()
+        link = self.home / ".claude/settings.json"
+        self.assertTrue(link.is_symlink())
+        self.assertIn("hooks", json.loads((real / "settings.json").read_text()))
+        self.assertEqual(json.loads((real / "settings.json").read_text())["x"], 1)
+        cfg = self.home / ".config/cleanup-crew"
+        cfg.mkdir(parents=True)
+        (real / "config.toml").write_text("")
+        (cfg / "config.toml").symlink_to(real / "config.toml")
+        cc.do_keep(["notes"], True)
+        self.assertTrue((cfg / "config.toml").is_symlink())
+        self.assertIn('"notes"', (real / "config.toml").read_text())
+
+
 class Misc(unittest.TestCase):
     def test_etime(self):
         self.assertEqual(cc._etime_seconds("05:03"), 303)
