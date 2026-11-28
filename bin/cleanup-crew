@@ -732,7 +732,7 @@ def end_cycle(state: dict, reason: str) -> None:
         return
     c["ended"] = iso(now())
     c["end_reason"] = reason
-    summary = {k: v for k, v in c.items() if k != "sessions"}
+    summary = {k: v for k, v in c.items() if k not in ("sessions", "skipped")}
     summary["sessions"] = len(c.get("sessions", []))
     state["history"].append(summary)
     state["cycle"] = None
@@ -790,11 +790,13 @@ def count_session(state: dict, session_id: str) -> bool:
     c = state.get("cycle")
     if not c or not session_id or session_id == c.get("start_session"):
         return False
-    if session_id in c["sessions"]:
+    if session_id in c["sessions"] or session_id in c.get("skipped", []):
         return False
     started = claude_started()
     if started is not None and started < from_iso(c["started"]):
-        # this process still has the old servers loaded
+        # this process still has the old servers loaded; remembered, so the ps walk and this
+        # line happen once per session, not at every prompt
+        c["skipped"] = (c.get("skipped", []) + [session_id])[-200:]
         log(f"session {session_id[:8]} not counted: its Claude Code started {iso(started)}, before the /clean")
         return False
     c["sessions"].append(session_id)
