@@ -289,7 +289,12 @@ class Hooks(Base):
         self.start()
         os.environ["CLEANUP_CREW_PROCESS_START"] = "1700000000"  # before the /clean
         self.hook("prompt", prompt="hi", session_id="s1")
+        self.hook("prompt", prompt="more", session_id="s1")
         self.assertEqual(self.state()["cycle"]["sessions"], [])
+        # looked up and logged once, not at every prompt of that session
+        log = (self.home / ".local/share/cleanup-crew/log.txt").read_text()
+        self.assertEqual(log.count("session s1 not counted"), 1)
+        self.assertEqual(self.state()["cycle"]["skipped"], ["s1"])
 
     def test_server_back_ends_cycle_and_next_clean_starts_at_zero(self):
         per = self.start()
