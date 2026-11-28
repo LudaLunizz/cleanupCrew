@@ -963,6 +963,21 @@ class Builds(Base):
         self.assertFalse([p for p in paths if "registry" in p])
         self.assertEqual(len(items), 3, paths)
 
+    def test_shared_target_stays_while_one_project_still_uses_it(self):
+        shared = self.tmp / "shared-target"
+        a, b = self.tmp / "a", self.tmp / "b"
+        a.mkdir()
+        b.mkdir()
+        cc.track_builds(f"CARGO_TARGET_DIR={shared} cargo build", str(a))
+        cc.track_builds(f"CARGO_TARGET_DIR={shared} cargo build", str(b))
+        self.cargo_dir(shared, days=1)
+        shutil.rmtree(b)  # the project that built last is gone, a still uses the folder
+        items, _ = cc.find_leftovers(cc.Config.load())
+        self.assertNotIn(str(shared), [i["path"] for i in items])
+        shutil.rmtree(a)
+        items, _ = cc.find_leftovers(cc.Config.load())
+        self.assertIn("project folder is gone", {i["path"]: i["why"] for i in items}[str(shared)])
+
     def test_in_source_cmake_build_is_not_a_build_folder(self):
         picked = self.tmp / "work"
         src = picked / "lib"
