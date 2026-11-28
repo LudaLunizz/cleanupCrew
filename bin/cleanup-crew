@@ -1741,10 +1741,12 @@ def find_leftovers(cfg: Config) -> tuple[list[dict], list[str]]:
     days = cfg.build_days
     notes: list[str] = []
     projects = read_json(data_dir() / "builds.json", {}).get("projects", {})
-    owner: dict[str, str] = {}  # build folder -> the tracked project it belongs to
+    # build folder -> the tracked projects that build into it (one shared CARGO_TARGET_DIR
+    # serves many projects)
+    owner: dict[str, list[str]] = {}
     for proj, e in projects.items():
         for o in e.get("outputs", []):
-            owner[os.path.normpath(o)] = proj
+            owner.setdefault(os.path.normpath(o), []).append(proj)
     candidates: dict[str, None] = {o: None for o in owner}
     inside: list[Path] = []
     for f in cfg.build_folders:
@@ -1765,7 +1767,7 @@ def find_leftovers(cfg: Config) -> tuple[list[dict], list[str]]:
         kind = build_kind(p)
         if not kind:
             continue  # a recorded folder that no longer looks like a build folder: leave it
-        proj = owner.get(c)
+        owners = owner.get(c, [])
         if kind == "cargo" and cargo_busy(p):
             notes.append(f"building right now, skipped: {c}")
             continue
@@ -1773,9 +1775,10 @@ def find_leftovers(cfg: Config) -> tuple[list[dict], list[str]]:
         if t - used < ACTIVE_SECS:
             notes.append(f"written in the last {ACTIVE_SECS // 60} minutes, skipped: {c}")
             continue
-        gone = bool(proj) and not os.path.exists(proj) and os.path.isdir(os.path.dirname(proj))
+        # left over only when every project that builds into it is gone
+        gone = bool(owners) and all(not os.path.exists(o) and os.path.isdir(os.path.dirname(o)) for o in owners)
         if gone:
-            why = f"its project folder is gone ({proj})"
+            why = f"its project folder is gone ({', '.join(owners)})"
         elif t - used > days * 86400:
             why = f"{kind} build files, unused {int((t - used) // 86400)} days"
         else:
