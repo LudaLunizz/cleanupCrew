@@ -709,11 +709,22 @@ def set_mcpjson_off(project: str, name: str, off: bool) -> None:
     write_json(p, data)
 
 
+def project_missing(scope: str, project: str | None) -> str:
+    """Why a local-scope server cannot be changed: `claude mcp` works on the project it is run in,
+    and run_claude falls back to the home folder when that folder is gone (drive not mounted, folder
+    deleted), which would remove or add the server in the wrong project."""
+    if scope == "local" and not (project and os.path.isdir(project)):
+        return f"the project folder is not there ({project}): not touched"
+    return ""
+
+
 def remove(server: Server) -> str:
     """'' when gone, else why not."""
     if server.scope == "project":
         set_mcpjson_off(server.project or "", server.name, True)
         return ""
+    if why := project_missing(server.scope, server.project):
+        return why
     ok, msg = run_claude(["mcp", "remove", "-s", server.scope, server.name], server.project)
     return "" if ok else (msg or "claude mcp remove failed")
 
@@ -723,6 +734,8 @@ def restore_one(entry: dict) -> str:
     if s.scope == "project":
         set_mcpjson_off(s.project or "", s.name, False)
         return ""
+    if why := project_missing(s.scope, s.project):
+        return why
     ok, msg = run_claude(["mcp", "add-json", "-s", s.scope, s.name, json.dumps(s.config)], s.project)
     return "" if ok else (msg or "claude mcp add-json failed")
 

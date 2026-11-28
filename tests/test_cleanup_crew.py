@@ -270,6 +270,33 @@ class CleanCycle(Base):
         self.assertIsNone(self.state()["cycle"])
         self.assertIn("restored", self.state()["history"][-1]["end_reason"])
 
+    def test_local_server_of_a_missing_project_folder_is_not_touched_in_the_home_folder(self):
+        # `claude mcp` works on the folder it runs in; with the project gone it would run in the
+        # home folder and remove/add the server there
+        self.write_claude_json({"projects": {
+            str(self.proj): {"mcpServers": {"cad": stdio(6)}},
+            str(self.home): {"mcpServers": {"cad": stdio(2)}},
+        }})
+        out = cc.do_clean(str(self.home), "s0")
+        self.assertIn("removed 2 MCP server(s)", out)
+        cj = self.claude_json()
+        self.assertEqual(cj["projects"][str(self.proj)]["mcpServers"], {})
+        self.assertEqual(cj["projects"][str(self.home)]["mcpServers"], {})
+        shutil.rmtree(self.proj)
+        out = cc.do_restore("all")
+        self.assertIn("the project folder is not there", out)
+        # the home folder's own server came back, the gone project's server did not join it
+        home_servers = self.claude_json()["projects"][str(self.home)]["mcpServers"]
+        self.assertEqual(home_servers, {"cad": stdio(2)})
+        # removing: the stale entry stays, the home folder's own server is not the one removed
+        self.write_claude_json({"projects": {
+            str(self.proj): {"mcpServers": {"cad": stdio(6)}},
+            str(self.home): {"mcpServers": {"cad": stdio(2)}},
+        }})
+        why = cc.remove(cc.Server("cad", "local", stdio(6), str(self.proj)))
+        self.assertIn("not there", why)
+        self.assertEqual(list(self.claude_json()["projects"][str(self.home)]["mcpServers"]), ["cad"])
+
     def test_nothing_to_clean(self):
         self.write_claude_json({})
         self.assertIn("nothing to clean", cc.do_clean(str(self.home), "s0"))
