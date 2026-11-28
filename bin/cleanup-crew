@@ -376,23 +376,36 @@ class Session:
         pass
 
     def tools(self, deadline: float) -> tuple[list[dict], str]:
-        init = self.request(_rpc(1, "initialize", INIT_PARAMS), deadline)
-        if "error" in init:
-            raise McpError(f"initialize: {init['error'].get('message', init['error'])}")
+        init = self._answer(self.request(_rpc(1, "initialize", INIT_PARAMS), deadline), "initialize")
         instructions = (init.get("result") or {}).get("instructions") or ""
         self.notify(INITIALIZED)
         tools: list[dict] = []
         cursor = None
         for i in range(2, 102):  # at most 100 pages
-            reply = self.request(_rpc(i, "tools/list", {"cursor": cursor} if cursor else {}), deadline)
-            if "error" in reply:
-                raise McpError(f"tools/list: {reply['error'].get('message', reply['error'])}")
+            reply = self._answer(self.request(_rpc(i, "tools/list", {"cursor": cursor} if cursor else {}), deadline),
+                                 "tools/list")
             result = reply.get("result") or {}
-            tools.extend(result.get("tools") or [])
+            page = result.get("tools") or []
+            if not all(isinstance(t, dict) for t in page):
+                raise McpError("tools/list: odd tool entries")
+            tools.extend(page)
             cursor = result.get("nextCursor")
             if not cursor:
                 break
         return tools, str(instructions)
+
+    @staticmethod
+    def _answer(reply, what: str) -> dict:
+        """The reply when it is a normal JSON-RPC answer; McpError for an error or an odd shape
+        (a server that answers with a string or a list must not stop /clean for the others)."""
+        if not isinstance(reply, dict):
+            raise McpError(f"{what}: odd answer")
+        err = reply.get("error")
+        if err is not None:
+            raise McpError(f"{what}: {err.get('message', err) if isinstance(err, dict) else err}")
+        if not isinstance(reply.get("result") or {}, dict):
+            raise McpError(f"{what}: odd answer")
+        return reply
 
 
 class StdioSession(Session):
@@ -638,11 +651,11 @@ def measure(server: Server) -> Cost:
             tools, instructions = s.tools(deadline)
         finally:
             s.close()
+        return cost_of(server.name, tools, instructions)
     except McpError as e:
         return Cost(error=str(e))
-    except (KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
         return Cost(error=f"odd config or answer ({e.__class__.__name__})")
-    return cost_of(server.name, tools, instructions)
 
 
 def tool_search_basis(full_total: int) -> str:

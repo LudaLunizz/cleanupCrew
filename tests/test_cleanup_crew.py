@@ -121,6 +121,34 @@ class Measure(Base):
         self.assertGreater(c.full, c.names)
         self.assertGreater(c.names, 0)
 
+    def test_odd_answers_are_an_error_for_that_server_not_a_crash(self):
+        # a server that answers with a string, a list or odd tool entries must not stop /clean
+        script = self.tmp / "odd_server.py"
+        script.write_text(
+            "import sys, json\n"
+            "mode = sys.argv[1]\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if 'id' not in m:\n"
+            "        continue\n"
+            "    if m['method'] == 'initialize':\n"
+            "        r = {'error': 'boom'} if mode == 'errstr' else {'result': [1]} if mode == 'reslist' else {'result': {}}\n"
+            "    else:\n"
+            "        r = {'result': {'tools': ['x']}}\n"
+            "    r.update(jsonrpc='2.0', id=m['id'])\n"
+            "    print(json.dumps(r), flush=True)\n"
+        )
+        for mode in ("errstr", "reslist", "toolstr"):
+            c = cc.measure(cc.Server("odd", "user", {"command": sys.executable, "args": [str(script), mode]}))
+            self.assertTrue(c.error, mode)
+            self.assertEqual(c.tools, 0, mode)
+        # and /clean --dry-run still lists the others
+        self.write_claude_json({"mcpServers": {
+            "odd": {"command": sys.executable, "args": [str(script), "reslist"]}, "github": stdio(4)}})
+        out = cc.do_clean(str(self.proj), dry_run=True)
+        self.assertIn("github", out)
+        self.assertIn("not measured", out)
+
     def test_missing_command(self):
         c = cc.measure(cc.Server("x", "user", {"command": "/no/such/thing"}))
         self.assertIn("cannot start", c.error)
