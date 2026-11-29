@@ -1303,6 +1303,12 @@ class ReviewTen(Base):
         (t / "debug/other").write_bytes(b"y" * 100)
         self.assertEqual(cc._walk_stats(t)[1], 5100)
 
+    def test_wrappers_with_a_duration_or_an_option_value(self):
+        for cmd in ("timeout 5m cargo build", "timeout 1.5h cargo test", "timeout -s KILL 60 cargo build",
+                    "sudo -u bob npm install", "env -u X cargo build"):
+            self.assertEqual([b["tool"] for b in cc.build_commands(cmd, str(self.proj))],
+                             [cmd.split()[-2]], cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
