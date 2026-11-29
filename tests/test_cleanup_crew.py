@@ -1228,6 +1228,20 @@ class ReviewTen(Base):
         self.write_config('[usage]\nshare = true\n')
         self.assertTrue(cc.Config.load().share)
 
+    def test_a_broken_state_file_is_set_aside_not_fatal_for_every_hook(self):
+        d = self.home / ".local/share/cleanup-crew"
+        d.mkdir(parents=True)
+        (d / "state.json").write_text('{"cycle": nul')  # cut short
+        (d / "builds.json").write_text("[]")  # not an object
+        r = self.hook("prompt", prompt="/clean", session_id="s0")
+        self.assertIn("removed 4 MCP server(s)", r["reason"])
+        self.assertIsNotNone(self.state()["cycle"])
+        self.assertEqual(len(list(d.glob("state.json.broken-*"))), 1)
+        self.assertIn("could not be read", (d / "log.txt").read_text())
+        self.assertIn("no builds noted yet", cc.do_builds_tracked())
+        self.assertEqual(cc.track_builds("cargo build", str(self.proj)), 1)
+        self.assertEqual(len(list(d.glob("builds.json.broken-*"))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

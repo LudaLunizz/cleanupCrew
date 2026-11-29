@@ -136,6 +136,33 @@ def read_json(path: Path, default):
         return default
 
 
+def read_own_json(path: Path) -> dict:
+    """One of cleanupCrew's own files (state.json, builds.json). When it cannot be read as an
+    object (a full disk cut it short, a hand edit went wrong), it is set aside next to itself and
+    a new one is started: otherwise every hook after it would fail on it, for good."""
+    try:
+        data = read_json(path, {})
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = None
+    if isinstance(data, dict):
+        return data
+    aside = path.with_name(f"{path.name}.broken-{dt.datetime.fromtimestamp(now()).strftime('%Y%m%d-%H%M%S')}")
+    with contextlib.suppress(OSError):
+        os.replace(path, aside)
+    log(f"{path.name} could not be read: set aside as {aside.name}, started again")
+    return {}
+
+
+def peek_own_json(path: Path) -> dict:
+    """Read one of cleanupCrew's own files without the lock: {} when it is not there or broken
+    (the next locked write sets a broken one aside)."""
+    try:
+        data = read_json(path, {})
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _real(path: Path) -> Path:
     return path.resolve() if path.is_symlink() else path
 
@@ -243,7 +270,7 @@ def locked_state():
     d.mkdir(parents=True, exist_ok=True)
     with open(d / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        state = read_json(d / "state.json", {})
+        state = read_own_json(d / "state.json")
         state.setdefault("version", 1)
         state.setdefault("cycle", None)
         state.setdefault("history", [])
@@ -1421,7 +1448,7 @@ def send_due(cfg: Config) -> bool:
     """Always with every = "change"; once a day otherwise (a clock in the future counts as due)."""
     if cfg.every == "change":
         return True
-    last = read_json(data_dir() / "state.json", {}).get("last_send", 0)
+    last = peek_own_json(data_dir() / "state.json").get("last_send", 0)
     if not isinstance(last, (int, float)):
         return True
     return last > now() or now() - last >= SEND_EVERY
@@ -1632,7 +1659,7 @@ def locked_builds():
     d.mkdir(parents=True, exist_ok=True)
     with open(d / ".builds-lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = read_json(d / "builds.json", {})
+        data = read_own_json(d / "builds.json")
         data.setdefault("version", 1)
         data.setdefault("projects", {})
         data.setdefault("deleted", {"count": 0, "bytes": 0})
@@ -1819,7 +1846,7 @@ def find_leftovers(cfg: Config) -> tuple[list[dict], list[str]]:
     t = now()
     days = cfg.build_days
     notes: list[str] = []
-    projects = read_json(data_dir() / "builds.json", {}).get("projects", {})
+    projects = peek_own_json(data_dir() / "builds.json").get("projects", {})
     # build folder -> the tracked projects that build into it (one shared CARGO_TARGET_DIR
     # serves many projects)
     owner: dict[str, list[str]] = {}
@@ -1884,7 +1911,7 @@ def do_builds_list() -> str:
     total = sum(i["size"] for i in items)
     write_json(plan_path(), {"made": now(), "items": items})
     lines = []
-    if not cfg.build_folders and not read_json(data_dir() / "builds.json", {}).get("projects"):
+    if not cfg.build_folders and not peek_own_json(data_dir() / "builds.json").get("projects"):
         lines.append("cleanupCrew builds: no builds noted yet and no folder picked. "
                      "Pick the folder your build files are in: /clean builds folder PATH")
         return "\n".join(lines)
@@ -1983,7 +2010,7 @@ def do_builds_days(arg: str) -> str:
 
 
 def do_builds_tracked() -> str:
-    data = read_json(data_dir() / "builds.json", {})
+    data = peek_own_json(data_dir() / "builds.json")
     projects = data.get("projects", {})
     if not projects:
         return "cleanupCrew builds: no builds noted yet (the hook notes every build Claude runs)."
