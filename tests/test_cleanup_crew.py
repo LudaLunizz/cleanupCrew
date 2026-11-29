@@ -1331,6 +1331,23 @@ class ReviewTen(Base):
         c = cc.measure(cc.Server("remote", "user", {"type": "http", "url": url}))
         self.assertEqual(c.error, "answer is not JSON")
 
+    def test_odd_shapes_in_the_config_files_are_skipped(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        (other / ".mcp.json").write_text(json.dumps({"mcpServers": ["x"]}))
+        (self.proj / ".mcp.json").write_text(json.dumps({"mcpServers": {"shared": stdio(1), "bad": "x"}}))
+        self.write_claude_json({
+            "mcpServers": {"github": stdio(1)},
+            "projects": {str(self.proj): {"mcpServers": [1], "disabledMcpjsonServers": "shared"},
+                         str(other): "odd"},
+        })
+        found = sorted((s.name, s.scope) for s in cc.find_servers())
+        self.assertEqual(found, [("github", "user"), ("shared", "project")])
+        self.write_claude_json({"mcpServers": "x", "projects": []})
+        self.assertEqual(cc.find_servers(), [])
+        self.assertIsNone(self.hook("session-start", session_id="s1", cwd=str(self.proj)))
+        self.assertFalse((self.home / ".local/share/cleanup-crew/log.txt").exists())  # no hook error
+
 
 if __name__ == "__main__":
     unittest.main()
