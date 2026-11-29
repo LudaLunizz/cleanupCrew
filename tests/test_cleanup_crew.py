@@ -1266,6 +1266,22 @@ class ReviewTen(Base):
         c = cc.measure(cc.Server("loop", "user", {"command": sys.executable, "args": [str(script)]}))
         self.assertEqual((c.error, c.tools), ("", 4))  # first page + the page of the cursor, then stop
 
+    def test_one_failing_server_does_not_stop_clean_halfway(self):
+        self.write_claude_json({"mcpServers": {"github": stdio(2)}, "projects": {str(self.proj): {}}})
+        (self.proj / ".mcp.json").write_text(json.dumps({"mcpServers": {"shared": stdio(2)}}))
+        (self.proj / ".claude").mkdir()
+        (self.proj / ".claude/settings.local.json").write_text("{broken")
+        out = cc.do_clean(str(self.proj), "s0")
+        self.assertIn("removed 1 MCP server(s)", out)
+        self.assertIn("Not removed:", out)
+        self.assertIn("shared: JSONDecodeError", out)
+        with cc.locked_state() as st:
+            self.assertEqual(st["cycle"]["servers"], ["github"])
+        # a broken backup file is skipped, the others are restored
+        backup = Path(st["cycle"]["backup"])
+        (backup / "99-bad.json").write_text("{")
+        self.assertIn("restored github", cc.do_restore("all"))
+
 
 if __name__ == "__main__":
     unittest.main()

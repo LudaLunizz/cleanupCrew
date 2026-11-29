@@ -1185,7 +1185,11 @@ def do_clean(cwd: str, session_id: str = "", dry_run: bool = False) -> str:
         entry = {"name": s.name, "scope": s.scope, "project": s.project, "config": s.config,
                  "tools": c.tools, "full": c.full, "names": c.names, "error": c.error}
         write_json(backup / f"{i:02d}-{s.scope}-{norm(s.name)}.json", entry)
-        why = remove(s)
+        try:
+            why = remove(s)
+        except Exception as e:  # noqa: BLE001 - one server (a broken settings.local.json, say) must
+            # not stop /clean halfway: the ones removed before it would be gone without a cycle
+            why = f"{e.__class__.__name__}: {e}"
         (failed if why else removed).append((s, c, why, rows[i]))
         log(f"remove {s.where} {s.name}: {'ok' if not why else why}")
     if not removed:
@@ -1282,7 +1286,12 @@ def do_restore(which: str) -> str:
             backup = state["history"][-1].get("backup")
     if not backup or not Path(backup).is_dir():
         return "cleanupCrew: no /clean to undo."
-    entries = [read_json(p, {}) for p in sorted(Path(backup).glob("*.json"))]
+    entries = []
+    for p in sorted(Path(backup).glob("*.json")):
+        e = peek_own_json(p)
+        if isinstance(e.get("name"), str) and e.get("scope") in ("user", "local", "project") \
+                and isinstance(e.get("config"), dict):
+            entries.append(e)
     if which and which != "all":
         entries = [e for e in entries if e.get("name") == which]
         if not entries:
@@ -1292,7 +1301,10 @@ def do_restore(which: str) -> str:
     for e in entries:
         if (e["name"], e["scope"], e.get("project")) in present:
             continue
-        why = restore_one(e)
+        try:
+            why = restore_one(e)
+        except Exception as ex:  # noqa: BLE001 - the others are still put back
+            why = f"{ex.__class__.__name__}: {ex}"
         (failed if why else done).append((e["name"], why))
         log(f"restore {e['scope']} {e['name']}: {'ok' if not why else why}")
     if done:
