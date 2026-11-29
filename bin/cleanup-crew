@@ -319,7 +319,8 @@ def settings_list(path: Path, key: str) -> list[str]:
 
 def project_mcp_off(project: str, entry: dict) -> set[str]:
     """Servers of a project's .mcp.json that Claude Code will not start."""
-    off = set(entry.get("disabledMcpjsonServers") or [])
+    v = entry.get("disabledMcpjsonServers")
+    off = {str(x) for x in v} if isinstance(v, list) else set()
     for p in (
         claude_dir() / "settings.json",
         Path(project) / ".claude" / "settings.json",
@@ -335,16 +336,24 @@ def find_servers() -> list[Server]:
     claude.ai connectors (Anthropic's) and plugin servers are not in these files, so they are
     never listed and never touched.
     """
+    def servers_in(d) -> dict:
+        """The {name: config} map of an mcpServers key; anything else (a list, a string, a
+        hand edit gone wrong) is skipped, so one odd file does not stop /clean for all."""
+        v = d.get("mcpServers") if isinstance(d, dict) else None
+        return {str(n): c for n, c in v.items() if isinstance(c, dict)} if isinstance(v, dict) else {}
+
     cj = read_json(claude_json(), {})
-    out = [Server(n, "user", c) for n, c in (cj.get("mcpServers") or {}).items()]
-    for project, entry in (cj.get("projects") or {}).items():
-        for n, c in (entry.get("mcpServers") or {}).items():
+    out = [Server(n, "user", c) for n, c in servers_in(cj).items()]
+    projects = cj.get("projects") if isinstance(cj, dict) else None
+    for project, entry in (projects if isinstance(projects, dict) else {}).items():
+        entry = entry if isinstance(entry, dict) else {}
+        for n, c in servers_in(entry).items():
             out.append(Server(n, "local", c, project))
         mcp = Path(project) / ".mcp.json"
         if mcp.is_file():
             try:
-                servers = read_json(mcp, {}).get("mcpServers") or {}
-            except json.JSONDecodeError:
+                servers = servers_in(read_json(mcp, {}))
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                 servers = {}
             off = project_mcp_off(project, entry)
             for n, c in servers.items():
