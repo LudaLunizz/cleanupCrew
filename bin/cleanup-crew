@@ -177,21 +177,27 @@ class Config:
         except tomllib.TOMLDecodeError as e:
             # never fall back to defaults: an empty keep-list would remove the servers it keeps
             raise ValueError(f"{cls.path()} is not valid TOML: {e}") from e
-        usage = raw.get("usage", {})
-        clear = raw.get("clear", {})
-        builds = raw.get("builds", {})
+        keep = raw.get("keep", [])
+        if not isinstance(keep, list):
+            # `keep = "github"` would be read letter by letter: a keep-list that keeps nothing
+            raise ValueError(f"{cls.path()}: keep must be a list of names, like keep = [\"github\"]")
+        table = lambda k: raw[k] if isinstance(raw.get(k), dict) else {}  # noqa: E731
+        usage, clear, builds = table("usage"), table("clear"), table("builds")
         days = builds.get("days", 14)
         files = str(clear.get("files", "off"))
         every = str(usage.get("every", "day"))
+        folders = builds.get("folders", [])
+        share = usage.get("share", False)
         return cls(
-            keep=[str(k) for k in raw.get("keep", [])],
-            share=bool(usage.get("share", False)),
+            keep=[str(k) for k in keep],
+            share=share is True,  # only a real true: share = "false" is a string, and bool() of it is True
             url=str(usage.get("url", "")),
             every=every if every in SEND_MODES else "day",
             clear_files=files if files in CLEAR_MODES else "off",
             clear_folder=str(clear.get("folder", "")),
-            build_folders=[str(f) for f in builds.get("folders", [])],
-            build_days=days if isinstance(days, int) and 1 <= days <= 3650 else 14,
+            build_folders=[str(f) for f in folders] if isinstance(folders, list) else [],
+            # bool is an int in Python: days = true must not mean 1 day
+            build_days=days if isinstance(days, int) and not isinstance(days, bool) and 1 <= days <= 3650 else 14,
         )
 
     def sweep_folder(self) -> Path:
