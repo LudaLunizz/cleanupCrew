@@ -1250,6 +1250,22 @@ class ReviewTen(Base):
         t.write_text("\n".join(json.dumps(x) for x in [good, *odd]) + "\n")
         self.assertEqual(cc.context_size(t), 15)
 
+    def test_a_repeated_cursor_does_not_count_the_same_tools_again(self):
+        script = self.tmp / "loop_server.py"
+        script.write_text(
+            "import sys, json\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if 'id' not in m:\n"
+            "        continue\n"
+            "    r = {'result': {}} if m['method'] == 'initialize' else \\\n"
+            "        {'result': {'tools': [{'name': 'a'}, {'name': 'b'}], 'nextCursor': 'same'}}\n"
+            "    r.update(jsonrpc='2.0', id=m['id'])\n"
+            "    print(json.dumps(r), flush=True)\n"
+        )
+        c = cc.measure(cc.Server("loop", "user", {"command": sys.executable, "args": [str(script)]}))
+        self.assertEqual((c.error, c.tools), ("", 4))  # first page + the page of the cursor, then stop
+
 
 if __name__ == "__main__":
     unittest.main()

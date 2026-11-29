@@ -420,6 +420,7 @@ class Session:
         self.notify(INITIALIZED)
         tools: list[dict] = []
         cursor = None
+        seen: set[str] = set()
         for i in range(2, 102):  # at most 100 pages
             reply = self._answer(self.request(_rpc(i, "tools/list", {"cursor": cursor} if cursor else {}), deadline),
                                  "tools/list")
@@ -429,8 +430,11 @@ class Session:
                 raise McpError("tools/list: odd tool entries")
             tools.extend(page)
             cursor = result.get("nextCursor")
-            if not cursor:
+            # a server that hands out the same cursor again would send the same page up to 100
+            # times, and each copy would be counted
+            if not cursor or str(cursor) in seen:
                 break
+            seen.add(str(cursor))
         return tools, str(instructions)
 
     @staticmethod
