@@ -212,6 +212,11 @@ cleanup-crew clean --dry-run
 
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `CLAUDE_CONFIG_DIR` are respected.
 
+A `state.json` or `builds.json` that cannot be read (cut short by a full disk, a hand edit) is
+set aside as `<name>.broken-<time>` and a new one is started; `log.txt` says so. In
+`config.toml`, `keep` must be a list (`keep = ["github"]`); anything else stops `/clean` with an
+error rather than run with a keep-list it could not read, and `share` is on only for `share = true`.
+
 ## Sharing (opt-in)
 
 The public Worker is `https://cleanup-crew-usage.ludalunizz.workers.dev`; put it in `config.toml` (`[usage] url`) and run `/clean share on`. With sharing on and a Worker address in `config.toml`, cleanupCrew sends one anonymous
@@ -227,7 +232,8 @@ records in between wait in `state.json` and go together. To send at every sessio
 set `every = "change"` under `[usage]` in `config.toml`. `/clean send` always sends at once. `cleanup-crew send --dry-run` prints the
 exact body. Numbers above the Worker's limits are capped before they go out. A record the
 Worker refuses (it says which one) is dropped and written to `log.txt`, and the rest are sent;
-records older than 30 days are dropped too, because the Worker no longer takes them.
+records older than 30 days are dropped too, because the Worker no longer takes them. With sharing
+off nothing is sent, and the waiting records still only go back 30 days.
 
 ## Development
 
