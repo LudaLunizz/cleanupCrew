@@ -1738,12 +1738,20 @@ def _walk_stats(p: Path) -> tuple[float, int]:
     if not p.is_dir() or p.is_symlink():
         return max(st.st_mtime, st.st_atime), st.st_size
     best, total = 0.0, 0
+    seen: set[tuple[int, int]] = set()
     for dirpath, _, files in os.walk(p):
         for n in files:
             try:
                 s = os.lstat(os.path.join(dirpath, n))
             except OSError:
                 continue
+            # cargo hard-links each binary (target/debug/app is deps/app-<hash>): one file on
+            # disk, freed once
+            if s.st_nlink > 1:
+                if (s.st_dev, s.st_ino) in seen:
+                    best = max(best, s.st_mtime, s.st_atime)
+                    continue
+                seen.add((s.st_dev, s.st_ino))
             total += s.st_size
             best = max(best, s.st_mtime, s.st_atime)
     return best or st.st_mtime, total

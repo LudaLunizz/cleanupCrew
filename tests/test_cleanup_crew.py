@@ -1295,6 +1295,14 @@ class ReviewTen(Base):
         self.assertEqual(len(days), cc.DAY_BACK)  # only what the server would still take
         self.assertEqual(len(st["queue"]), 2 * cc.DAY_BACK)
 
+    def test_hard_links_are_counted_once(self):
+        t = self.tmp / "target"
+        (t / "debug/deps").mkdir(parents=True)
+        (t / "debug/deps/app-0123456789abcdef").write_bytes(b"x" * 5000)
+        os.link(t / "debug/deps/app-0123456789abcdef", t / "debug/app")
+        (t / "debug/other").write_bytes(b"y" * 100)
+        self.assertEqual(cc._walk_stats(t)[1], 5100)
+
 
 if __name__ == "__main__":
     unittest.main()
