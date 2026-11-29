@@ -1208,5 +1208,26 @@ class Builds(Base):
         self.assertEqual(len(hooks["PostToolUse"]), 2)
 
 
+class ReviewTen(Base):
+    """The fixes of the third review round."""
+
+    def write_config(self, text):
+        p = self.home / ".config/cleanup-crew/config.toml"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def test_config_values_of_the_wrong_type(self):
+        self.write_config('keep = "github"\n')  # a string, not a list: never read letter by letter
+        with self.assertRaises(ValueError):
+            cc.Config.load()
+        self.write_config('keep = []\nusage = "x"\n[builds]\ndays = true\nfolders = "/x"\n')
+        cfg = cc.Config.load()
+        self.assertEqual((cfg.build_days, cfg.build_folders, cfg.share), (14, [], False))
+        self.write_config('[usage]\nshare = "false"\n')  # opt-in: only a real true turns it on
+        self.assertFalse(cc.Config.load().share)
+        self.write_config('[usage]\nshare = true\n')
+        self.assertTrue(cc.Config.load().share)
+
+
 if __name__ == "__main__":
     unittest.main()
