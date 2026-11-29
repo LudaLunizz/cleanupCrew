@@ -857,6 +857,14 @@ def claude_started() -> float | None:
     return None
 
 
+def queue_add(state: dict, rec: dict) -> None:
+    """Queue one record for the badges. Records the server would refuse (older than DAY_BACK
+    days) go at the same time: with sharing off nothing is ever sent, and the queue would grow
+    in state.json without end (every hook reads and writes all of it)."""
+    oldest = (dt.date.fromtimestamp(now()) - dt.timedelta(days=DAY_BACK - 1)).isoformat()
+    state["queue"] = [r for r in state["queue"] if str(r.get("day", "")) >= oldest] + [rec]
+
+
 def count_session(state: dict, session_id: str) -> bool:
     c = state.get("cycle")
     if not c or not session_id or session_id == c.get("start_session"):
@@ -878,7 +886,7 @@ def count_session(state: dict, session_id: str) -> bool:
         "at": now(), "ended": False, "cycle": c["n"], "servers": len(c["servers"]), "tools": c["tools"],
         "tokens": c["per_session"], "full_tokens": c["full"], "basis": c["basis"], "exact": 0,
     }
-    state["queue"].append(rec)
+    queue_add(state, rec)
     with open(data_dir() / "usage.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({k: v for k, v in rec.items() if k not in ("sid", "at", "ended")}) + "\n")
     return True
@@ -1030,7 +1038,7 @@ def record_clear(state: dict, sid: str, size: int) -> bool:
     state["seq"] += 1
     rec = {"kind": "clear", "seq": state["seq"], "sid": sid, "day": dt.date.fromtimestamp(now()).isoformat(),
            "at": now(), "ended": True, "tokens": size}
-    state["queue"].append(rec)
+    queue_add(state, rec)
     with open(data_dir() / "usage.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"clear": True, "seq": rec["seq"], "day": rec["day"], "tokens": size}) + "\n")
     return True

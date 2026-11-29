@@ -1282,6 +1282,19 @@ class ReviewTen(Base):
         (backup / "99-bad.json").write_text("{")
         self.assertIn("restored github", cc.do_restore("all"))
 
+    def test_the_queue_does_not_grow_without_end_while_sharing_is_off(self):
+        cc.do_clean(str(self.proj), "s0")
+        day = 86400
+        for i in range(40):  # one session a day for 40 days, never sent (sharing is off)
+            os.environ["CLEANUP_CREW_NOW"] = str(1800000000 + i * day)
+            with cc.locked_state() as st:
+                self.assertTrue(cc.count_session(st, f"sess-{i}"))
+                cc.record_clear(st, f"abcdef{i:04d}", 1000)
+        with cc.locked_state() as st:
+            days = sorted({r["day"] for r in st["queue"]})
+        self.assertEqual(len(days), cc.DAY_BACK)  # only what the server would still take
+        self.assertEqual(len(st["queue"]), 2 * cc.DAY_BACK)
+
 
 if __name__ == "__main__":
     unittest.main()
