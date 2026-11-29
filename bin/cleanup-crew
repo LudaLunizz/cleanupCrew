@@ -582,7 +582,14 @@ class HttpSession(Session):
                         if isinstance(reply, dict) and reply.get("id") == msg["id"]:
                             return reply
                 raise McpError("stream ended without an answer")
-            return json.loads(r.read() or b"{}")
+            body = r.read()
+            if not body.strip():
+                # an empty 200/202 is no answer: read as {} it looked like a server with 0 tools
+                raise McpError(f"empty answer (HTTP {r.status})")
+            try:
+                return json.loads(body)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise McpError("answer is not JSON") from None
 
 
 class SseSession(Session):
