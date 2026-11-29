@@ -1517,6 +1517,15 @@ NO_DESCEND = {".git", ".hg", ".svn", "rustup", ".rustup", ".cargo", "cargo-regis
 BUILD_WORD = re.compile(r"(?:^|[\s/;&|(])(cargo|npm|pnpm|yarn|bun|gradlew?|zig|cmake)(?=\s|$)")
 SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
 WRAPPERS = {"time", "nice", "nohup", "env", "command", "exec", "sudo", "rtk", "ionice", "chrt"}
+DURATION = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")  # timeout 60, timeout 5m, nice 10
+# wrapper options that take the next word as their value
+WRAPPER_VALUE_OPTS = {
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "sudo": {"-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "--class", "-n", "--classdata", "-p", "--pid"},
+    "env": {"-u", "--unset"},
+}
 CARGO_BUILDS = {"build", "b", "test", "t", "run", "r", "check", "c", "clippy", "bench", "doc", "rustc",
                 "nextest", "llvm-cov", "tarpaulin", "miri"}
 # options before the subcommand that take the next word as their value (`cargo --color always build`,
@@ -1579,11 +1588,16 @@ def build_commands(command: str, cwd: str) -> list[dict]:
         except ValueError:
             continue
         env: dict[str, str] = {}
+        wrapper = ""
         while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in WRAPPERS
-                         or words[0].startswith("-") or words[0] == "bypass" or words[0].isdigit()
+                         or words[0].startswith("-") or words[0] == "bypass" or DURATION.match(words[0])
                          or words[0] == "timeout"):
             w = words.pop(0)
-            if "=" in w and not w.startswith("-"):
+            if w in WRAPPERS or w == "timeout":
+                wrapper = w
+            elif w in WRAPPER_VALUE_OPTS.get(wrapper, ()) and words:
+                words.pop(0)  # `timeout -s KILL`, `sudo -u bob`: the value is not the command
+            elif "=" in w and not w.startswith("-"):
                 k, v = w.split("=", 1)
                 env[k] = v
         if not words:
