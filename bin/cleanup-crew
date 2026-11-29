@@ -914,7 +914,11 @@ def _usage_size(line: bytes) -> int | None:
         return None
     if not isinstance(d, dict) or d.get("type") != "assistant" or d.get("isSidechain"):
         return None
-    u = (d.get("message") or {}).get("usage") or {}
+    # any shape can turn up in a transcript; one odd line must not stop the hook that reads it
+    msg = d.get("message")
+    u = msg.get("usage") if isinstance(msg, dict) else None
+    if not isinstance(u, dict):
+        return None
     n = 0
     for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
         v = u.get(k)

@@ -1242,6 +1242,14 @@ class ReviewTen(Base):
         self.assertEqual(cc.track_builds("cargo build", str(self.proj)), 1)
         self.assertEqual(len(list(d.glob("builds.json.broken-*"))), 1)
 
+    def test_odd_transcript_lines_are_skipped_not_a_crash(self):
+        t = self.tmp / "t.jsonl"
+        good = {"type": "assistant", "message": {"usage": {"input_tokens": 10, "output_tokens": 5}}}
+        odd = [{"type": "assistant", "message": "text"}, {"type": "assistant", "message": {"usage": [1]}},
+               {"type": "assistant", "message": None}]
+        t.write_text("\n".join(json.dumps(x) for x in [good, *odd]) + "\n")
+        self.assertEqual(cc.context_size(t), 15)
+
 
 if __name__ == "__main__":
     unittest.main()
