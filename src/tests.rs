@@ -1,0 +1,121 @@
+//! Unit tests of the parts that need no process, disk or network.
+
+use crate::builds::*;
+use crate::core::*;
+use crate::counting::{etime_seconds, valid_sid};
+use crate::mcp::{cost_of, sse_events};
+use crate::servers::{expand_str, norm, protected_tool};
+use serde_json::json;
+use std::io::Cursor;
+
+#[test]
+fn fmt_and_gib_move_up_a_unit_when_they_round_up() {
+    let f: Vec<String> = [5, 999, 1234, 9_949, 9_990, 10_000, 12_345, 999_499, 999_500, 999_999, 2_500_000].into_iter().map(fmt).collect();
+    assert_eq!(f, ["5", "999", "1.2k", "9.9k", "10k", "10k", "12k", "999k", "1.0M", "1.0M", "2.5M"]);
+    let g: Vec<String> = [0, 1024, (1 << 20) - 1, 1 << 20, (1 << 30) - 1, 1 << 30, 3 << 30].into_iter().map(gib).collect();
+    assert_eq!(g, ["0 kB", "1 kB", "1 MB", "1 MB", "1.0 GB", "1.0 GB", "3.0 GB"]);
+}
+
+#[test]
+fn cost_math() {
+    let tools = [json!({"name": "a", "description": "d".repeat(300), "inputSchema": {"type": "object"}})];
+    let c = cost_of("srv", &tools, "");
+    assert_eq!(c.names, round_i("mcp__srv__a\n".len() as f64 / CHARS_PER_TOKEN));
+    assert!(c.full > 100);
+    // an empty schema and a missing description are replaced as the full definition does
+    let odd = cost_of("srv", &[json!({"name": "x", "inputSchema": {}})], "");
+    assert_eq!(odd.tools, 1);
+    // characters, not bytes: the same text in a multi-byte script costs the same
+    assert_eq!(cost_of("s", &[], &"é".repeat(30)).names, 10);
+}
+
+#[test]
+fn names_expansion_and_ids() {
+    assert_eq!(norm("my server.v2"), "my_server_v2");
+    assert!(protected_tool("claude_ai_Gmail", &[]) && protected_tool("plugin_foo_bar", &[]));
+    assert!(protected_tool("my_server", &["my server".to_string()]) && !protected_tool("other", &["x".to_string()]));
+    std::env::set_var("CC_TEST_SET", "v");
+    assert_eq!(expand_str("${CC_TEST_SET}/${CC_TEST_UNSET:-dflt}/${CC_TEST_UNSET}/$x"), "v/dflt//$x");
+    assert!(valid_sid("abcdef12-3456") && !valid_sid("../etc/passwd") && !valid_sid("abc"));
+}
+
+#[test]
+fn ps_etime() {
+    assert_eq!(etime_seconds("00:05"), Some(5));
+    assert_eq!(etime_seconds("01:02:03"), Some(3723));
+    assert_eq!(etime_seconds("2-03:04:05"), Some(((2 * 24 + 3) * 60 + 4) * 60 + 5));
+    assert_eq!(etime_seconds("nonsense"), None);
+}
+
+#[test]
+fn paths_are_normalised_like_os_path() {
+    assert_eq!(normpath("/a//b/./c/../d/"), "/a/b/d");
+    assert_eq!(normpath("a/../.."), "..");
+    assert_eq!(normpath(""), ".");
+    assert_eq!(normpath("/.."), "/");
+}
+
+#[test]
+fn shlex_matches_python() {
+    let s = |t: &str| shlex_split(t);
+    assert_eq!(s(r#"a "b c" 'd e' f\ g"#), Some(vec!["a".into(), "b c".into(), "d e".into(), "f g".into()]));
+    assert_eq!(s("cargo build # a comment"), Some(vec!["cargo".into(), "build".into()]));
+    assert_eq!(s(r#""a\"b" "c\d""#), Some(vec!["a\"b".into(), "c\\d".into()]));
+    assert_eq!(s(r#"x '' y"#), Some(vec!["x".into(), "".into(), "y".into()]));
+    assert_eq!(s("ls 'unclosed"), None);
+}
+
+fn tools(c: &str, cwd: &str) -> Vec<(String, String)> {
+    build_commands(c, cwd).into_iter().map(|b| (b.tool, b.cwd)).collect()
+}
+
+#[test]
+fn build_commands_parsing() {
+    std::env::set_var("HOME", "/h");
+    let cwd = "/p";
+    let one = |t: &str, c: &str| vec![(t.to_string(), c.to_string())];
+    assert_eq!(tools("cd sub && cargo build --release", cwd), one("cargo", "/p/sub"));
+    assert_eq!(tools("rtk bypass cargo clippy -- -D warnings", cwd), one("cargo", cwd));
+    assert_eq!(tools("timeout 60 cargo +nightly test", cwd), one("cargo", cwd));
+    assert_eq!(tools("cd \"$HOME/p q\" && cargo build", cwd), one("cargo", "/h/p q"));
+    assert_eq!(tools("cd ${HOME}/x; cargo test", cwd), one("cargo", "/h/x"));
+    assert_eq!(tools("cd $WORK/x && cargo build", cwd), vec![], "an unknown folder notes nothing");
+    let b = &build_commands("CARGO_TARGET_DIR=/tmp/t cargo b", cwd)[0];
+    assert_eq!(b.env, [("CARGO_TARGET_DIR".to_string(), "/tmp/t".to_string())]);
+    let names: Vec<String> = tools("npm ci; yarn; ./gradlew assembleDebug | tail; zig build", cwd).into_iter().map(|t| t.0).collect();
+    assert_eq!(names, ["npm", "yarn", "gradle", "zig"]);
+    assert_eq!(tools("cmake --build build -j8", cwd), one("cmake", cwd));
+    // options before the subcommand do not hide the build
+    for c in ["cargo --color always build", "cargo -Z unstable-options --config x=y test", "npm --prefix app install", "pnpm -C app run build", "yarn --cwd app install"] {
+        assert_eq!(tools(c, cwd).len(), 1, "{c}");
+    }
+    for none in ["git status", "cargo fmt", "cargo --version", "echo cargo build", "npm view x", "zig fmt .", "cmake --version", "grep cargo Cargo.toml", "ls 'unclosed", "cargo --color always fmt"] {
+        assert!(tools(none, cwd).is_empty(), "{none}");
+    }
+    for (cmd, tool) in [("timeout 5m cargo build", "cargo"), ("timeout 1.5h cargo test", "cargo"), ("timeout -s KILL 60 cargo build", "cargo"), ("sudo -u bob npm install", "npm"), ("env -u X cargo build", "cargo")] {
+        assert_eq!(tools(cmd, cwd).iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), [tool], "{cmd}");
+    }
+}
+
+#[test]
+fn build_options_are_read_in_all_three_forms() {
+    let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(opt(&a(&["--prefix", "web"]), &["--prefix"]), Some("web".into()));
+    assert_eq!(opt(&a(&["--prefix=web"]), &["--prefix"]), Some("web".into()));
+    assert_eq!(opt(&a(&["-Bbuild"]), &["-B", "--build"]), Some("build".into()));
+    assert_eq!(opt(&a(&["-B"]), &["-B"]), None);
+}
+
+#[test]
+fn sse_streams_are_read_event_by_event() {
+    let text = "event: endpoint\ndata: /m?x=1\n\n: comment\ndata: a\ndata: b\n\nevent: message\r\ndata: last";
+    let got: Vec<(String, String)> = sse_events(Cursor::new(text)).collect();
+    assert_eq!(got, [("endpoint".into(), "/m?x=1".into()), ("message".into(), "a\nb".into()), ("message".into(), "last".into())]);
+}
+
+#[test]
+fn python_style_json() {
+    let v = json!({"a": [1, 2], "b": "é\u{1F600}", "c": {"d": null}});
+    let want = "{\"a\": [1, 2], \"b\": \"\\u00e9\\ud83d\\ude00\", \"c\": {\"d\": null}}";
+    assert_eq!(py_dumps(&v), want);
+}

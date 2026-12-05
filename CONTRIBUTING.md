@@ -7,18 +7,19 @@ commands; the [README](README.md) says what cleanupCrew does.
 
 | Path | What |
 |---|---|
-| `bin/cleanup-crew` | the whole program: /clean, the hooks, install (Python 3.11+, standard library only) |
-| `tests/` | unittest suite with a fake `claude` CLI and fake MCP servers; never touches your real config |
+| `src/` | the whole program: /clean, the hooks, install (Rust; unit tests in `src/tests.rs`) |
+| `tests/cli.rs`, `examples/` | end-to-end tests of the real binary with a fake `claude` CLI and fake MCP servers (`examples/`); never touches your real config |
 | `worker/` | the opt-in usage receiver (Cloudflare Worker + D1, plain JavaScript) |
 
-Needed: Python 3.11+, Node 22.13+ for the Worker tests. Nothing to install.
+Needed: Rust 1.89+ (`cargo`), Node 22.13+ for the Worker tests and for the check of the usage payload against `worker/src/validate.js` (skipped without `node`).
 
 ## Before you open a pull request
 
 These are what CI runs (`.github/workflows/`):
 
 ```sh
-python3 -W error::ResourceWarning -m unittest discover -s tests -v
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 cd worker && npm test
 ```
 
