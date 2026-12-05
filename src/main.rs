@@ -85,7 +85,7 @@ fn run(argv: &[String]) -> Res<i32> {
             println!("{}", clean::do_sweep(&rest[0], rest.iter().any(|a| a == "--wait"))?);
         }
         "send" if rest.iter().any(|a| a == "--quiet") => {
-            usage::do_send(false)?;
+            usage::do_send(/* dry_run = */ false)?;
         }
         "clean" => println!("{}", clean::do_clean("", rest.iter().any(|a| a == "--dry-run" || a == "dry"))?),
         _ => println!("{}", hooks::handle_command(argv, "")?),

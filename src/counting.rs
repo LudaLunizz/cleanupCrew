@@ -48,6 +48,7 @@ fn ps(pid: u32, fields: &[&str]) -> String {
 pub fn etime_seconds(text: &str) -> Option<i64> {
     let re = Regex::new(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$").unwrap();
     let m = re.captures(text.trim())?;
+    // lint-allow(result-to-default): the regex only matches digits so the parse cannot really fail
     let g = |i: usize| m.get(i).map(|x| x.as_str().parse::<i64>().unwrap_or(0)).unwrap_or(0);
     Some(((g(1) * 24 + g(2)) * 60 + g(3)) * 60 + g(4))
 }
@@ -160,6 +161,7 @@ pub fn valid_sid(sid: &str) -> bool {
 }
 
 fn glob_projects(base: &Path, file: &str) -> Option<PathBuf> {
+    // lint-allow(swallowed-error): a missing projects folder means no transcript was found
     for d in fs::read_dir(base.join("projects")).ok()?.flatten() {
         let p = d.path().join(file);
         if p.exists() {
@@ -230,10 +232,12 @@ fn noname_dir() -> PathBuf {
 /// `move` (with `off` or `delete` nothing is left to read, so those clears cannot be counted).
 pub fn noname_clear_folder() -> Option<PathBuf> {
     let base = noname_dir();
+    // lint-allow(swallowed-error): a missing clear-files file means moving is off
     let mode = fs::read_to_string(base.join("clear-files")).ok()?;
     if mode.trim() != "move" {
         return None;
     }
+    // lint-allow(result-to-default): a missing clear-folder file means the default folder
     let f = fs::read_to_string(base.join("clear-folder")).map(|t| t.trim().to_string()).unwrap_or_default();
     let p = if f.is_empty() { base.join("cleared-sessions") } else { PathBuf::from(f) };
     p.is_absolute().then_some(p)
@@ -315,6 +319,7 @@ pub fn record_clear(state: &mut J, sid: &str, size: i64) -> bool {
 pub fn session_files(base: &Path, sid: &str) -> Vec<PathBuf> {
     let mut out = vec![];
     let sorted_dir = |p: PathBuf| -> Vec<fs::DirEntry> {
+        // lint-allow(result-to-default): a missing or unreadable folder lists as empty for the sweep
         let mut v: Vec<_> = fs::read_dir(p).map(|d| d.flatten().collect()).unwrap_or_default();
         v.sort_by_key(|e| e.file_name());
         v
@@ -356,7 +361,7 @@ pub fn rm(p: &Path) -> std::io::Result<()> {
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
-        let _ = fs::remove_file(dst);
+        remove_noted(dst);
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)
     } else if meta.is_dir() {
         fs::create_dir_all(dst)?;
@@ -415,6 +420,7 @@ pub fn sweep(sid: &str, mode: &str, folder: &Path, base: Option<&Path>) -> Strin
 
 /// Run this program again with `args`, detached: Claude Code does not wait for it.
 pub fn detach(args: &[&str]) {
+    // lint-allow(swallowed-error): without a current exe there is nothing to start and the caller carries on
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

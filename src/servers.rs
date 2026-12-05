@@ -241,7 +241,7 @@ fn project_missing(scope: &str, project: Option<&str>) -> String {
 /// "" when gone, else why not.
 pub fn remove(server: &Server) -> Res<String> {
     if server.scope == "project" {
-        set_mcpjson_off(server.project.as_deref().unwrap_or(""), &server.name, true)?;
+        set_mcpjson_off(server.project.as_deref().unwrap_or(""), &server.name, /* off = */ true)?;
         return Ok(String::new());
     }
     let why = project_missing(&server.scope, server.project.as_deref());
@@ -256,7 +256,7 @@ pub fn restore_one(entry: &J) -> Res<String> {
     let project = entry.get("project").and_then(J::as_str);
     let (name, scope) = (entry.gs("name"), entry.gs("scope"));
     if scope == "project" {
-        set_mcpjson_off(project.unwrap_or(""), &name, false)?;
+        set_mcpjson_off(project.unwrap_or(""), &name, /* off = */ false)?;
         return Ok(String::new());
     }
     let why = project_missing(&scope, project);

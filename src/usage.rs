@@ -146,6 +146,7 @@ pub fn do_send(dry_run: bool) -> Res<String> {
             }
             let err_text = reply.get("error").filter(|e| e.truthy()).map(py_str).unwrap_or_default();
             let Some(m) = refused.captures(&err_text) else { break };
+            // lint-allow(result-to-default): an index that does not parse ends the retry loop below
             let idx: usize = m[1].parse().unwrap_or(usize::MAX);
             if reply.get("ok").is_some_and(J::truthy) || idx >= batch.len() {
                 break;

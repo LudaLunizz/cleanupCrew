@@ -167,7 +167,9 @@ fn stub() -> (u16, Seen) {
                 seen.lock().unwrap().push((path.clone(), msg.clone()));
                 let (code, ctype, out) = stub_answer(&path, &msg);
                 let head = format!("HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                // lint-allow(drop-call-result): the client may hang up before the stub answers
                 let _ = stream.write_all(head.as_bytes());
+                // lint-allow(drop-call-result): the client may hang up before the stub answers
                 let _ = stream.write_all(out.as_bytes());
             });
         }
@@ -528,7 +530,7 @@ fn a_failing_server_keeps_the_queue_for_next_time() {
 
 #[test]
 fn the_payload_is_accepted_by_the_worker_validation() {
-    let Some(node) = ["node", "nodejs"].into_iter().find(|n| Command::new(n).arg("--version").output().is_ok()) else { return };
+    let Some(node) = ["node", "nodejs"].into_iter().find(|n| Command::new(n).arg("--version").output().is_ok()) else { panic!("node is needed for this test (CI installs it)") };
     let validate = Path::new(env!("CARGO_MANIFEST_DIR")).join("worker/src/validate.js");
     let fx = Fx::new();
     fx.reason("/clean");
