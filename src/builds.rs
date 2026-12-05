@@ -421,6 +421,7 @@ fn ftime(m: &fs::Metadata) -> f64 {
 type Visit<'a> = dyn FnMut(&Path, &mut Vec<String>, &[String]) + 'a;
 
 pub fn walk(top: &Path, visit: &mut Visit) {
+    // lint-allow(swallowed-error): an unreadable folder is skipped like a missing one so the walk goes on
     let Ok(rd) = fs::read_dir(top) else { return };
     let (mut dirs, mut files) = (vec![], vec![]);
     for e in rd.flatten() {
@@ -451,6 +452,7 @@ pub fn walk_stats(p: &Path) -> (f64, i64) {
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     walk(p, &mut |dir, _, files| {
         for n in files {
+            // lint-allow(swallowed-error): a file that vanished or is unreadable adds no size to the total
             let Ok(m) = fs::symlink_metadata(dir.join(n)) else { continue };
             // cargo hard-links each binary (target/debug/app is deps/app-<hash>): one file on
             // disk, freed once
@@ -480,6 +482,7 @@ pub fn cargo_busy(p: &Path) -> bool {
                         let _ = f.unlock();
                     }
                     Err(fs::TryLockError::WouldBlock) => busy = true,
+                    // lint-allow(swallowed-error): other lock errors count as not busy so the folder is still listed
                     Err(_) => {}
                 }
             }
@@ -612,6 +615,7 @@ fn cargo_inside(target: &Path, t: f64) -> Vec<J> {
                     continue;
                 }
                 for sub in ["deps", "build", ".fingerprint"] {
+                    // lint-allow(swallowed-error): an unreadable cache folder is skipped like a missing one
                     let Ok(rd) = fs::read_dir(prof.join(sub)) else { continue };
                     for f in rd.flatten() {
                         let fname = f.file_name().to_string_lossy().into_owned();
@@ -764,7 +768,9 @@ fn do_builds_delete() -> Res<String> {
             skipped.push(format!("{} (used since the list was made)", p.display()));
             continue;
         }
-        let _ = rm(&p);
+        if let Err(e) = rm(&p) {
+            log(&format!("could not delete {}: {e}", p.display()));
+        }
         if !p.exists() {
             freed += size;
             done += 1;
@@ -773,7 +779,7 @@ fn do_builds_delete() -> Res<String> {
             skipped.push(format!("{} (could not delete all of it)", p.display()));
         }
     }
-    let _ = fs::remove_file(plan_path());
+    remove_noted(&plan_path());
     with_builds(|data| {
         data["deleted"]["count"] = json!(data["deleted"].gi("count") + done);
         data["deleted"]["bytes"] = json!(data["deleted"].gi("bytes") + freed);
@@ -867,8 +873,8 @@ pub fn do_builds(rest: &[String]) -> Res<String> {
     match sub {
         "" | "list" | "dry" => do_builds_list(),
         "delete" => do_builds_delete(),
-        "folder" => do_builds_folder(&arg, true),
-        "unfolder" | "forget" => do_builds_folder(&arg, false),
+        "folder" => do_builds_folder(&arg, /* add = */ true),
+        "unfolder" | "forget" => do_builds_folder(&arg, /* add = */ false),
         "days" => do_builds_days(&arg),
         "tracked" | "noted" => do_builds_tracked(),
         _ => Ok("cleanupCrew builds commands: /clean builds (list leftovers), /clean builds delete, /clean builds folder [PATH], /clean builds unfolder PATH, /clean builds days [N], /clean builds tracked".into()),

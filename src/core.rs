@@ -155,6 +155,7 @@ pub fn which(name: &str) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         let p = dir.join(name);
+        // lint-allow(result-to-default): an unreadable candidate simply is not the executable we look for
         if fs::metadata(&p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false) {
             return Some(p.to_string_lossy().into_owned());
         }
@@ -197,6 +198,7 @@ pub fn normpath(p: &str) -> String {
 
 /// Path.resolve(): the real path when it exists, else the path made absolute and normalised.
 pub fn resolve(p: &Path) -> PathBuf {
+    // lint-allow(result-to-default): a missing path falls back to the normalised absolute path by design
     fs::canonicalize(p).unwrap_or_else(|_| {
         let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
         PathBuf::from(normpath(&s(&abs)))
@@ -308,7 +310,9 @@ pub fn read_own_json(path: &Path) -> Res<J> {
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let aside_name = format!("{name}.broken-{}", stamp());
-    let _ = fs::rename(path, path.with_file_name(&aside_name));
+    if let Err(e) = fs::rename(path, path.with_file_name(&aside_name)) {
+        log(&format!("could not set {name} aside: {e}"));
+    }
     log(&format!("{name} could not be read: set aside as {aside_name}, started again"));
     Ok(json!({}))
 }
@@ -389,6 +393,15 @@ pub fn append_line(path: &Path, line: &str) -> Res<()> {
     Ok(())
 }
 
+/// Remove a file; a missing one is fine, any other failure goes to the log.
+pub fn remove_noted(path: &Path) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log(&format!("could not remove {}: {e}", path.display()));
+        }
+    }
+}
+
 pub fn log(line: &str) {
     let d = data_dir();
     if fs::create_dir_all(&d).is_ok() {
@@ -455,6 +468,7 @@ impl Config {
             Err(e) => return Err(e.into()),
         };
         // never fall back to defaults: an empty keep-list would remove the servers it keeps
+        // lint-allow(flattened-error): the parse error is only shown to the user as text
         let raw: toml::Table = text.parse().map_err(|e| Error(format!("{} is not valid TOML: {e}", path.display())))?;
         Self::from_table(&raw, &path)
     }

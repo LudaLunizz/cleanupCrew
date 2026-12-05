@@ -16,12 +16,12 @@ pub fn handle_command(args: &[String], session_id: &str) -> Res<String> {
     let rest = if args.is_empty() { &[] } else { &args[1..] };
     let first = rest.first().cloned().unwrap_or_default();
     match cmd {
-        "" | "now" | "run" => do_clean(session_id, false),
-        "dry" | "dry-run" | "--dry-run" | "preview" => do_clean(session_id, true),
+        "" | "now" | "run" => do_clean(session_id, /* dry_run = */ false),
+        "dry" | "dry-run" | "--dry-run" | "preview" => do_clean(session_id, /* dry_run = */ true),
         "stats" | "status" => do_stats(),
         "restore" | "undo" => do_restore(if rest.is_empty() { "all" } else { &first }),
-        "keep" => do_keep(rest, true),
-        "unkeep" => do_keep(rest, false),
+        "keep" => do_keep(rest, /* add = */ true),
+        "unkeep" => do_keep(rest, /* add = */ false),
         "share" => do_share(&first),
         "files" => do_files(&first),
         "folder" => do_folder(&rest.join(" ")),
@@ -209,7 +209,7 @@ pub fn do_install(uninstall: bool) -> Res<String> {
     strip_hooks(&mut settings);
     if uninstall {
         write_json(&settings_path, &settings)?;
-        let _ = std::fs::remove_file(&cmd_path);
+        remove_noted(&cmd_path);
         return Ok(format!(
             "cleanupCrew: hooks and /clean removed (backup settings.json.bak-cleanup-crew). {} and {} are left in place.",
             bin_path.display(),
