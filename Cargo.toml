@@ -1,0 +1,29 @@
+[package]
+name = "cleanup-crew"
+version = "0.2.9"
+edition = "2021"
+rust-version = "1.89"
+description = "/clean for Claude Code: removes your own MCP servers and counts the tokens it saves"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "cleanup-crew"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4.45"
+libc = "0.2.191"
+regex = "1.13.2"
+serde = "1.0.229"
+serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
+toml = "1.2.3"
+ureq = "3.5.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -172,12 +172,13 @@ build, so the worst case is a slower build.
 
 ## Install
 
-Needs Python 3.11+ (standard library only), Claude Code, Linux or macOS.
+Needs Rust 1.89+ to build (one binary, no runtime to install), Claude Code, Linux or macOS.
 
 ```sh
 git clone https://github.com/LudaLunizz/cleanupCrew
 cd cleanupCrew
-./bin/cleanup-crew install
+cargo build --release
+./target/release/cleanup-crew install
 ```
 
 `install` copies the program to `~/.local/bin/cleanup-crew`. It writes the `/clean` command to
@@ -238,7 +239,7 @@ off nothing is sent, and the waiting records still only go back 30 days.
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests       # bin/cleanup-crew, with a fake claude and fake MCP servers
+cargo test                                  # src/ + tests/cli.rs, with a fake claude and fake MCP servers (examples/)
 cd worker && npm test                       # the Worker, on node:sqlite
 ```
 

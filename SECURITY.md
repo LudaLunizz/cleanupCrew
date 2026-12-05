@@ -20,7 +20,7 @@ Only the latest release (or the latest `main`, while there is no release) gets s
 
 ## What is in scope
 
-- `bin/cleanup-crew` reads `~/.claude.json` and the Claude Code settings files, and changes them through `claude mcp remove` / `claude mcp add-json`, `settings.local.json` of a project (`disabledMcpjsonServers`) and, on `install`, `~/.claude/settings.json` (hooks).
+- `cleanup-crew` (the Rust binary, `src/`) reads `~/.claude.json` and the Claude Code settings files, and changes them through `claude mcp remove` / `claude mcp add-json`, `settings.local.json` of a project (`disabledMcpjsonServers`) and, on `install`, `~/.claude/settings.json` (hooks).
 - It starts every MCP server it removes once, with that server's own command, arguments, environment and headers from your config, to ask for its tools.
 - It keeps backups of removed server definitions in `~/.local/share/cleanup-crew/removed/`. These can hold the same secrets as your config (API keys in `env` or `headers`), with your user's file permissions.
 - With sharing on, it posts anonymous records to the Worker address in `config.toml`.
