@@ -181,10 +181,10 @@ cargo build --release
 ./target/release/cleanup-crew install
 ```
 
-On Linux x86_64 you can skip the build: download `cleanup-crew-0.3.1-linux-x86_64` and
+On Linux x86_64 you can skip the build: download `cleanup-crew-0.3.2-linux-x86_64` and
 `SHA256SUMS.txt` from the [latest release](https://github.com/LudaLunizz/cleanupCrew/releases/latest),
 check it with `sha256sum -c --ignore-missing SHA256SUMS.txt`, then `chmod +x` it and run
-`./cleanup-crew-0.3.1-linux-x86_64 install`. There is no macOS binary; build from source there.
+`./cleanup-crew-0.3.2-linux-x86_64 install`. There is no macOS binary; build from source there.
 
 `install` copies the program to `~/.local/bin/cleanup-crew`. It writes the `/clean` command to
 `~/.claude/commands/clean.md` and adds five hooks to `~/.claude/settings.json`: UserPromptSubmit,
