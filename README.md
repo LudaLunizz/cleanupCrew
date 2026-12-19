@@ -250,4 +250,6 @@ cd worker && npm test                       # the Worker, on node:sqlite
 
 ## License
 
+Copyright © 2026 LudaLunizz.
+
 MIT
