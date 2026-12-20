@@ -4,7 +4,7 @@
 
 Please report it **privately**, not in a public issue.
 
-This repository is private, so GitHub's report form is not available. Contact the maintainer, LudaLunizz, directly on GitHub and say it is about security; details go only to the maintainer.
+Go to the **Security** tab of this repository, choose **Report a vulnerability**, and fill in the form. Only you and the maintainer can see the report.
 
 Please include:
 
@@ -21,8 +21,8 @@ Only the latest release (or the latest `main`, while there is no release) gets s
 ## What is in scope
 
 - `cleanup-crew` (the Rust binary, `src/`) reads `~/.claude.json` and the Claude Code settings files, and changes them through `claude mcp remove` / `claude mcp add-json`, `settings.local.json` of a project (`disabledMcpjsonServers`) and, on `install`, `~/.claude/settings.json` (hooks).
-- It starts every MCP server it removes once, with that server's own command, arguments, environment and headers from your config, to ask for its tools.
-- It keeps backups of removed server definitions in `~/.local/share/cleanup-crew/removed/`. These can hold the same secrets as your config (API keys in `env` or `headers`), with your user's file permissions.
+- It starts every MCP server it removes once, with that server's own command, arguments, environment and headers from your config, to ask for its tools. A project `.mcp.json` server is only started when you approved it in Claude Code.
+- It keeps backups of removed server definitions in `~/.local/share/cleanup-crew/removed/`. These can hold the same secrets as your config (API keys in `env` or `headers`); they are readable only by you (mode 600).
 - With sharing on, it posts anonymous records to the Worker address in `config.toml`.
 - `worker/`: input validation, the daily cap and anything that would let a request store more than the documented numbers.
 

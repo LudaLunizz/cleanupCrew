@@ -199,6 +199,11 @@ pub fn do_install(uninstall: bool) -> Res<String> {
     let bin_path = home().join(".local").join("bin").join("cleanup-crew");
     let settings_path = claude_dir().join("settings.json");
     let cmd_path = claude_dir().join("commands").join("clean.md");
+    // a /clean command of the user's own is never overwritten or deleted
+    let foreign = std::fs::read_to_string(&cmd_path).is_ok_and(|t| !t.contains("cleanupCrew"));
+    if foreign && !uninstall {
+        return err(format!("{} is a /clean command of your own: rename it, then run install again", cmd_path.display()));
+    }
     let mut settings = read_json(&settings_path, json!({}))?;
     if !settings.is_object() {
         return err(format!("{} is not a JSON object", settings_path.display()));
@@ -209,7 +214,9 @@ pub fn do_install(uninstall: bool) -> Res<String> {
     strip_hooks(&mut settings);
     if uninstall {
         write_json(&settings_path, &settings)?;
-        remove_noted(&cmd_path);
+        if !foreign {
+            remove_noted(&cmd_path);
+        }
         return Ok(format!(
             "cleanupCrew: hooks and /clean removed (backup settings.json.bak-cleanup-crew). {} and {} are left in place.",
             bin_path.display(),

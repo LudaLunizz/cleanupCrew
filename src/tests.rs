@@ -32,7 +32,7 @@ fn cost_math() {
 #[test]
 fn names_expansion_and_ids() {
     assert_eq!(norm("my server.v2"), "my_server_v2");
-    assert!(protected_tool("claude_ai_Gmail", &[]) && protected_tool("plugin_foo_bar", &[]));
+    assert!(protected_tool("claude_ai_Gmail", &[]) && protected_tool("plugin_foo_bar", &[]) && protected_tool("ide", &[]));
     assert!(protected_tool("my_server", &["my server".to_string()]) && !protected_tool("other", &["x".to_string()]));
     std::env::set_var("CC_TEST_SET", "v");
     assert_eq!(expand_str("${CC_TEST_SET}/${CC_TEST_UNSET:-dflt}/${CC_TEST_UNSET}/$x"), "v/dflt//$x");
@@ -118,4 +118,40 @@ fn python_style_json() {
     let v = json!({"a": [1, 2], "b": "é\u{1F600}", "c": {"d": null}});
     let want = "{\"a\": [1, 2], \"b\": \"\\u00e9\\ud83d\\ude00\", \"c\": {\"d\": null}}";
     assert_eq!(py_dumps(&v), want);
+}
+
+#[test]
+fn write_text_keeps_a_files_mode_and_makes_new_files_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (new, old) = (dir.path().join("backup.json"), dir.path().join("settings.json"));
+    write_text(&new, "{}").unwrap();
+    std::fs::write(&old, "{}").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+    write_text(&old, "{\"a\": 1}").unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&new), mode(&old)), (0o600, 0o644));
+}
+
+#[test]
+fn the_units_of_one_build_are_not_older_copies_of_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let prof = dir.path().join("target/debug");
+    let day = 86_400.0;
+    let t0 = 1_900_000_000.0;
+    // lib, build script and its run from one build; one copy from a build 10 days before
+    let units = [("aaaaaaaaaaaaaaaa", t0), ("bbbbbbbbbbbbbbbb", t0 - 60.0), ("cccccccccccccccc", t0 - 10.0 * day)];
+    for (h, t) in units {
+        for f in [prof.join(format!(".fingerprint/foo-{h}/lib-foo")), prof.join(format!("deps/libfoo-{h}.rlib"))] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, "x").unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(t);
+            let times = std::fs::FileTimes::new().set_accessed(at).set_modified(at);
+            std::fs::File::options().write(true).open(&f).unwrap().set_times(times).unwrap();
+        }
+    }
+    // 5 days later: past the 3 days for an older copy, but b is from the same build as a
+    let paths: Vec<String> = cargo_inside(&dir.path().join("target"), t0 + 5.0 * day).iter().map(|i| i.gs("path")).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.iter().all(|p| p.contains("cccccccccccccccc")), "{paths:?}");
 }

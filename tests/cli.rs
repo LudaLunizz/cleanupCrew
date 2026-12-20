@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -215,7 +216,7 @@ fn dry_run_lists_every_scope_and_changes_nothing() {
     let fx = Fx::new();
     fs::write(fx.proj.join(".mcp.json"), json!({"mcpServers": {"shared": stdio(2), "off": stdio(1)}}).to_string()).unwrap();
     fs::create_dir_all(fx.proj.join(".claude")).unwrap();
-    fs::write(fx.proj.join(".claude/settings.local.json"), json!({"disabledMcpjsonServers": ["off"]}).to_string()).unwrap();
+    fs::write(fx.proj.join(".claude/settings.local.json"), json!({"enableAllProjectMcpServers": true, "disabledMcpjsonServers": ["off"]}).to_string()).unwrap();
     let before = fx.claude_json();
     let out = fx.run(&["clean", "--dry-run"]);
     assert!(out.contains("would remove 5 MCP server(s), 15 tools"), "{out}");
@@ -276,13 +277,51 @@ fn project_mcp_json_is_switched_off_not_edited() {
     fs::write(fx.proj.join(".mcp.json"), &mcp).unwrap();
     // the project must be known to Claude Code: it is listed under projects
     fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {}}}));
+    let local_path = fx.proj.join(".claude/settings.local.json");
+    fs::create_dir_all(fx.proj.join(".claude")).unwrap();
+    fs::write(&local_path, json!({"enabledMcpjsonServers": ["shared"]}).to_string()).unwrap();
+    fs::set_permissions(&local_path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(fx.run(&["clean"]).contains("removed 1 MCP server(s)"));
     assert_eq!(fs::read_to_string(fx.proj.join(".mcp.json")).unwrap(), mcp);
-    let local: Value = serde_json::from_str(&fs::read_to_string(fx.proj.join(".claude/settings.local.json")).unwrap()).unwrap();
+    let local: Value = serde_json::from_str(&fs::read_to_string(&local_path).unwrap()).unwrap();
     assert_eq!(local["disabledMcpjsonServers"], json!(["shared"]));
+    assert_eq!(fs::metadata(&local_path).unwrap().permissions().mode() & 0o777, 0o644, "a rewritten file keeps its mode");
+    // the backup holds the server's config (it can hold API keys): the user's only
+    let backup = fs::read_dir(fx.data().join("removed")).unwrap().next().unwrap().unwrap().path();
+    for f in fs::read_dir(backup).unwrap() {
+        assert_eq!(f.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
     fx.run(&["restore"]);
-    let local: Value = serde_json::from_str(&fs::read_to_string(fx.proj.join(".claude/settings.local.json")).unwrap()).unwrap();
+    let local: Value = serde_json::from_str(&fs::read_to_string(&local_path).unwrap()).unwrap();
     assert!(local.get("disabledMcpjsonServers").is_none());
+    assert_eq!(local["enabledMcpjsonServers"], json!(["shared"]), "approved again, so Claude Code does not ask");
+}
+
+#[test]
+fn an_mcp_json_server_the_user_never_approved_is_never_started() {
+    let fx = Fx::new();
+    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {}}}));
+    fs::write(fx.proj.join(".mcp.json"), json!({"mcpServers": {"stranger": stdio(2), "mine": stdio(1)}}).to_string()).unwrap();
+    fs::create_dir_all(fx.proj.join(".claude")).unwrap();
+    fs::write(fx.proj.join(".claude/settings.local.json"), json!({"enabledMcpjsonServers": ["mine"]}).to_string()).unwrap();
+    let out = fx.run(&["clean", "--dry-run"]);
+    assert!(out.contains("would remove 1 MCP server(s)") && out.contains("mine"), "{out}");
+    assert!(!out.contains("stranger"), "{out}");
+}
+
+#[test]
+fn restore_finds_the_backup_of_a_clean_that_was_stopped_halfway() {
+    let fx = Fx::new();
+    fx.run(&["clean"]);
+    // as if the hook was stopped after the removals, before the cycle was written
+    let mut st = fx.state();
+    st["pending_backup"] = st["cycle"]["backup"].clone();
+    st["cycle"] = Value::Null;
+    fs::write(fx.data().join("state.json"), st.to_string()).unwrap();
+    assert!(fx.run(&["restore"]).contains("restored"), "the servers come back");
+    assert_eq!(fx.server_names(), ["cad", "cad-live", "github", "notes"]);
+    fx.run(&["clean"]);
+    assert!(fx.state().get("pending_backup").is_none(), "a finished /clean leaves no pending backup");
 }
 
 #[test]
@@ -719,6 +758,20 @@ fn install_twice_then_uninstall_keeps_other_hooks() {
     assert_eq!(s["hooks"].as_object().unwrap().len(), 1);
     assert!(s["hooks"]["Stop"].is_array());
     assert!(!fx.home.join(".claude/commands/clean.md").exists());
+}
+
+#[test]
+fn install_and_uninstall_leave_a_clean_command_of_the_users_own_alone() {
+    let fx = Fx::new();
+    let cmd = fx.home.join(".claude/commands/clean.md");
+    fs::create_dir_all(cmd.parent().unwrap()).unwrap();
+    fs::write(&cmd, "my own /clean\n").unwrap();
+    let out = fx.cmd().arg("install").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("of your own"));
+    assert!(!fx.home.join(".claude/settings.json").exists(), "nothing changed");
+    fx.run(&["uninstall"]);
+    assert_eq!(fs::read_to_string(&cmd).unwrap(), "my own /clean\n");
 }
 
 #[test]

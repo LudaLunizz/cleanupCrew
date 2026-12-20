@@ -46,20 +46,33 @@ fn settings_list(path: &Path, key: &str) -> Vec<String> {
     }
 }
 
-/// Servers of a project's .mcp.json that Claude Code will not start.
-fn project_mcp_off(project: &str, entry: &J) -> BTreeSet<String> {
-    let mut off: BTreeSet<String> = match entry.get("disabledMcpjsonServers") {
-        Some(J::Array(a)) => a.iter().map(py_str).collect(),
-        _ => BTreeSet::new(),
-    };
-    for p in [
+/// The servers of a project's .mcp.json that Claude Code starts: approved (by name, or all of
+/// them) and not switched off. One the user never approved never ran, so /clean must not start it.
+fn project_mcp_on(project: &str, entry: &J, servers: Vec<(String, J)>) -> Vec<(String, J)> {
+    let files = [
         claude_dir().join("settings.json"),
         Path::new(project).join(".claude").join("settings.json"),
         Path::new(project).join(".claude").join("settings.local.json"),
-    ] {
-        off.extend(settings_list(&p, "disabledMcpjsonServers"));
-    }
-    off
+    ];
+    let names = |key: &str| -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = match entry.get(key) {
+            Some(J::Array(a)) => a.iter().map(py_str).collect(),
+            _ => BTreeSet::new(),
+        };
+        for p in &files {
+            set.extend(settings_list(p, key));
+        }
+        set
+    };
+    // the most specific settings file that says it wins, as in Claude Code
+    let all = files
+        .iter()
+        .rev()
+        .find_map(|p| read_json(p, json!({})).ok()?.get("enableAllProjectMcpServers")?.as_bool())
+        .or_else(|| entry.get("enableAllProjectMcpServers")?.as_bool())
+        .unwrap_or(false);
+    let (on, off) = (names("enabledMcpjsonServers"), names("disabledMcpjsonServers"));
+    servers.into_iter().filter(|(n, _)| (all || on.contains(n)) && !off.contains(n)).collect()
 }
 
 /// The {name: config} map of an mcpServers key; anything else (a list, a string, a hand edit
@@ -94,11 +107,8 @@ pub fn find_servers() -> Res<Vec<Server>> {
                 Ok(v) => servers_in(&v),
                 Err(_) => vec![],
             };
-            let off = project_mcp_off(project, &entry);
-            for (n, c) in servers {
-                if !off.contains(&n) {
-                    out.push(Server::new(&n, "project", c, Some(project)));
-                }
+            for (n, c) in project_mcp_on(project, &entry, servers) {
+                out.push(Server::new(&n, "project", c, Some(project)));
             }
         }
     }
@@ -113,9 +123,13 @@ pub fn applies_to(server: &Server, cwd: &str) -> bool {
     cwd == p || cwd.starts_with(&format!("{}/", p.trim_end_matches('/')))
 }
 
-/// MCP tool calls that do not end a cycle: Anthropic connectors, plugins, the keep-list.
+/// MCP tool calls that do not end a cycle: Anthropic connectors, plugins, the IDE's built-in
+/// server (VS Code, JetBrains), the keep-list.
 pub fn protected_tool(server_part: &str, keep: &[String]) -> bool {
-    server_part.starts_with("claude_ai_") || server_part.starts_with("plugin_") || keep.iter().any(|k| norm(k) == server_part)
+    server_part.starts_with("claude_ai_")
+        || server_part.starts_with("plugin_")
+        || server_part == "ide"
+        || keep.iter().any(|k| norm(k) == server_part)
 }
 
 static VAR: OnceLock<Regex> = OnceLock::new();
@@ -215,11 +229,13 @@ pub fn set_mcpjson_off(project: &str, name: &str, off: bool) -> Res<()> {
         }
     };
     let mut names = strs(o.get("disabledMcpjsonServers"));
+    let mut en = strs(o.get("enabledMcpjsonServers"));
     if off {
         names.push(json!(name));
-        let en = strs(o.get("enabledMcpjsonServers"));
-        o.insert("enabledMcpjsonServers".into(), J::Array(en));
+    } else {
+        en.push(json!(name)); // it was approved before /clean took it out: without this Claude Code asks again
     }
+    o.insert("enabledMcpjsonServers".into(), J::Array(en));
     if names.is_empty() {
         o.remove("disabledMcpjsonServers");
     } else {

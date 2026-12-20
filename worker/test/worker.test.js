@@ -4,9 +4,9 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import worker, { badgeSvg, short } from "../src/index.js";
+import worker, { badgeSvg, rateKey, short } from "../src/index.js";
 import {
-  CLEAR_TOKENS_MAX, DAY_CLEARS_MAX, DAY_SESSIONS_MAX, MAX_SESSIONS, clearError, parseClears, parsePayload, recordError,
+  CLEAR_TOKENS_MAX, DAY_CLEARS_MAX, DAY_SESSIONS_MAX, DAY_TOTAL_MAX, MAX_SESSIONS, clearError, parseClears, parsePayload, recordError,
 } from "../src/validate.js";
 
 const NOW = Date.UTC(2026, 10, 25, 12);
@@ -163,7 +163,7 @@ test("POST stores records and replies with the counts", async () => {
   const res = await post(body(rec(), rec({ cycle: 2 })), env);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2 });
   assert.equal(count(env), 2);
 });
 
@@ -178,40 +178,63 @@ test("a bad record stores nothing, not even the good ones", async () => {
 test("a resend is stored once (id, seq)", async () => {
   const env = { DB: fakeD1() };
   let res = await post(body(rec(), rec()), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2 });
   res = await post(body(rec(), rec()), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 0, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 0 });
   // same seq with other numbers is still the same record: the first one stays
   res = await post(body(rec({ seq: 1, tokens: 5 })), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 1, new: 0, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 1, new: 0 });
   // the same seq twice in one request counts once
   res = await post(body(rec({ seq: 3 }), rec({ seq: 3 })), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 1, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 1 });
   // another install may use the same seq
   res = await post(body(rec({ id: "0123456789abcdef", seq: 1 })), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 1, new: 1, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 1, new: 1 });
   assert.equal(count(env), 4);
   assert.equal(env.DB.db.prepare("SELECT tokens FROM sessions WHERE id = ? AND seq = 1").get(ID).tokens, 1200);
 });
 
-test("one install adds at most DAY_SESSIONS_MAX sessions a day; the rest are dropped, not refused", async () => {
+test("one install adds at most DAY_SESSIONS_MAX sessions per server day; a request over it is refused whole", async () => {
   const env = { DB: fakeD1() };
-  const many = (from, n) => Array.from({ length: n }, (_, i) => rec({ seq: from + i }));
-  const first = await (await post(body(...many(1, 150)), env)).json();
-  assert.deepEqual(first, { ok: true, received: 150, new: 150, capped: 0 });
-  // a resend of the old 150 plus 100 new: the old ones use no room, 50 new fit
-  const second = await (await post(body(...many(1, 100), ...many(151, 100)), env)).json();
-  assert.deepEqual(second, { ok: true, received: 200, new: 50, capped: 50 });
+  const many = (from, n, over = {}) => Array.from({ length: n }, (_, i) => rec({ seq: from + i, ...over }));
+  assert.deepEqual(await (await post(body(...many(1, 150)), env)).json(), { ok: true, received: 150, new: 150 });
+  // the old 150 again plus 100 new: the old ones use no room, but 100 do not fit in 50
+  const over = await post(body(...many(1, 100), ...many(151, 100)), env);
+  assert.equal(over.status, 429);
+  assert.match((await over.json()).error, /^this install's room for today is used up/);
+  const wait = Number(over.headers.get("retry-after"));
+  assert.ok(wait > 0 && wait <= 86_400, `retry-after ${wait}`);
+  assert.equal(count(env), 150);
+  // 50 new fit
+  assert.deepEqual(await (await post(body(...many(1, 100), ...many(151, 50)), env)).json(), { ok: true, received: 150, new: 50 });
   assert.equal(count(env), DAY_SESSIONS_MAX);
-  const third = await (await post(body(...many(251, 10)), env)).json();
-  assert.deepEqual(third, { ok: true, received: 10, new: 0, capped: 10 });
-  // another install, or another day, has its own allowance
+  // a resend only still answers ok; records of an earlier day open no new room
+  assert.equal((await post(body(...many(1, 10)), env)).status, 200);
   const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-  const other = await (await post(body(rec({ id: "0123456789abcdef", seq: 1 })), env)).json();
-  assert.deepEqual([other.new, other.capped], [1, 0]);
-  const before = await (await post(body(rec({ seq: 999, day: yesterday })), env)).json();
-  assert.deepEqual([before.new, before.capped], [1, 0]);
-  assert.equal(count(env), DAY_SESSIONS_MAX + 2);
+  assert.equal((await post(body(...many(500, 10, { day: yesterday })), env)).status, 429);
+  // another install has its own room
+  assert.deepEqual(await (await post(body(rec({ id: "0123456789abcdef", seq: 1 })), env)).json(), { ok: true, received: 1, new: 1 });
+  assert.equal(count(env), DAY_SESSIONS_MAX + 1);
+  const room = env.DB.db.prepare("SELECT id, n FROM added_per_day WHERE kind = 'sessions' ORDER BY id").all();
+  assert.deepEqual(room.map((r) => [r.id, r.n]), [["*", DAY_SESSIONS_MAX + 1], ["0123456789abcdef", 1], [ID, DAY_SESSIONS_MAX]]);
+});
+
+test("all installs together add at most DAY_TOTAL_MAX records a day; past days are forgotten", async () => {
+  const env = { DB: fakeD1() };
+  const day = new Date().toISOString().slice(0, 10);
+  const set = env.DB.db.prepare("INSERT INTO added_per_day (day, id, kind, n) VALUES (?, ?, ?, ?)");
+  set.run(day, "*", "sessions", DAY_TOTAL_MAX - 1);
+  set.run("2026-01-01", "*", "sessions", 7);
+  const full = await post(body(rec({ seq: 1 }), rec({ seq: 2 })), env);
+  assert.equal(full.status, 429);
+  assert.match((await full.json()).error, /^all installs' room for today is used up/);
+  assert.equal(count(env), 0);
+  // the /clear records have a total of their own
+  assert.equal((await postClears(clears(), env)).status, 200);
+  assert.equal((await post(body(rec({ seq: 1 })), env)).status, 200);
+  assert.equal((await post(body(rec({ seq: 2, id: "0123456789abcdef" })), env)).status, 429);
+  assert.equal(count(env), 1);
+  assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM added_per_day WHERE day < ?").get(day).n, 0);
 });
 
 test("wrong method, content type, JSON and size", async () => {
@@ -230,12 +253,46 @@ test("rate limit answers 429 and stores nothing", async () => {
   assert.equal(count(env), 0);
 });
 
+test("the rate limit keys IPv6 on its /64, IPv4 as is", async () => {
+  assert.equal(rateKey("203.0.113.7"), "203.0.113.7");
+  assert.equal(rateKey(null), "unknown");
+  for (const ip of ["2001:db8:a:b:1:2:3:4", "2001:0DB8:a:b::9", "2001:db8:a:b::"]) assert.equal(rateKey(ip), "2001:db8:a:b::/64", ip);
+  assert.equal(rateKey("2001:db8::1"), "2001:db8:0:0::/64");
+  assert.equal(rateKey("1::2:3:4:5:6:7"), "1:0:2:3::/64");
+  const keys = [];
+  const env = { DB: fakeD1(), RATE: { limit: async ({ key }) => (keys.push(key), { success: true }) } };
+  await post(body(), env, { "cf-connecting-ip": "2001:db8:a:b:ffff::1" });
+  assert.deepEqual(keys, ["2001:db8:a:b::/64"]);
+});
+
+test("GETs at the same moment share one read; a failing read falls back to the last totals", async () => {
+  const env = { DB: fakeD1() };
+  let reads = 0;
+  let fail = false;
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    const s = prepare(sql);
+    if (!/^\s*SELECT/i.test(sql) || /WHERE/.test(sql)) return s; // the totals have no WHERE
+    reads += 1;
+    return { ...s, first: async () => { if (fail) throw new Error("D1 over quota"); return s.first(); } };
+  };
+  await post(body(rec({ tokens: 1000, full_tokens: 9000 })), env);
+  const all = await Promise.all(["/v1/stats", "/v1/badge/saved.svg", "/v1/stats"].map((p) => get(p, env)));
+  assert.deepEqual(all.map((r) => r.status), [200, 200, 200]);
+  assert.equal(reads, 3); // STATS, CLEAR_STATS, INSTALLS: once for the three
+  fail = true;
+  await post(body(rec({ seq: 2, tokens: 1000, full_tokens: 9000 })), env); // new row: the cache is dropped
+  const res = await get("/v1/stats", env);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).sessions, 1); // the last totals, not an error page
+});
+
 test("a burst of GETs reads the totals once; a POST with new rows shows at once", async () => {
   const env = { DB: fakeD1() };
   let reads = 0;
   const prepare = env.DB.prepare.bind(env.DB);
   env.DB.prepare = (sql) => {
-    if (/^\s*SELECT/i.test(sql) && !/WHERE id/.test(sql)) reads += 1;
+    if (/^\s*SELECT/i.test(sql) && !/WHERE/.test(sql)) reads += 1; // the totals have no WHERE
     return prepare(sql);
   };
   for (const p of ["/v1/stats", "/v1/badge/saved", "/v1/badge/sessions.svg", "/v1/stats"]) {
@@ -356,11 +413,11 @@ test("a good /clear record is accepted; anything else is refused", () => {
 test("POST /v1/clears stores, resends once, and caps a day", async () => {
   const env = { DB: fakeD1() };
   let res = await postClears(clears({}, { tokens: 120_000 }), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 2 });
   assert.equal(countClears(env), 2);
   assert.equal(count(env), 0); // nothing lands in sessions
   res = await postClears(clears({}, { tokens: 1 }), env); // resend: stored once, first numbers stay
-  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 0, capped: 0 });
+  assert.deepEqual(await res.json(), { ok: true, received: 2, new: 0 });
   assert.equal(env.DB.db.prepare("SELECT tokens FROM clears WHERE seq = 2").get().tokens, 120_000);
   // a bad record stores nothing
   res = await postClears(clears({ seq: 10 }, { seq: 11, tokens: -1 }), env);
@@ -369,10 +426,12 @@ test("POST /v1/clears stores, resends once, and caps a day", async () => {
   // a session body on the clears endpoint is refused, and the other way round
   assert.equal((await postClears(body(), env)).status, 400);
   assert.equal((await post(clears(), env)).status, 400);
-  // the day cap
+  // the day cap: 2 stored + 200 new is over, 198 new fit
   const many = Array.from({ length: 200 }, (_, i) => ({ seq: 100 + i }));
-  res = await postClears(clears(...many), env);
-  assert.deepEqual(await res.json(), { ok: true, received: 200, new: DAY_CLEARS_MAX - 2, capped: 2 });
+  assert.equal((await postClears(clears(...many), env)).status, 429);
+  assert.equal(countClears(env), 2);
+  res = await postClears(clears(...many.slice(2)), env);
+  assert.deepEqual(await res.json(), { ok: true, received: 198, new: DAY_CLEARS_MAX - 2 });
   assert.equal(countClears(env), DAY_CLEARS_MAX);
   // method, content type, rate limit
   assert.equal((await get("/v1/clears", env)).status, 405);
