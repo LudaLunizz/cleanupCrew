@@ -98,6 +98,8 @@ pub fn do_clean(session_id: &str, dry_run: bool) -> Res<String> {
     }
 
     let backup = removed_dir().join(stamp());
+    // noted before the first removal: if the hook is stopped halfway (its timeout), restore still finds it
+    with_state(|st| st["pending_backup"] = json!(s(&backup)))?;
     // (server, cost, why, row)
     let mut removed: Vec<(&Server, &Cost, &String)> = vec![];
     let mut failed: Vec<(&Server, String)> = vec![];
@@ -116,11 +118,13 @@ pub fn do_clean(session_id: &str, dry_run: bool) -> Res<String> {
         }
     }
     if removed.is_empty() {
+        with_state(drop_pending)?;
         let lines: Vec<String> = failed.iter().map(|(s, why)| format!("  {}: {why}", s.name)).collect();
         return Ok(format!("cleanupCrew: could not remove anything:\n{}", lines.join("\n")));
     }
 
     let cyc = with_state(|st| {
+        drop_pending(st);
         if st["cycle"].truthy() {
             end_cycle(st, "new /clean");
         }
@@ -201,9 +205,16 @@ pub fn do_stats() -> Res<String> {
     Ok(out.join("\n"))
 }
 
+/// The backup of a /clean that is done: its cycle has it now.
+fn drop_pending(st: &mut J) {
+    if let Some(o) = st.as_object_mut() {
+        o.remove("pending_backup");
+    }
+}
+
 pub fn do_restore(which: &str) -> Res<String> {
     let backup = with_state(|st| {
-        let mut b = st["cycle"].get("backup").and_then(J::as_str).map(String::from);
+        let mut b = st.get("pending_backup").or_else(|| st["cycle"].get("backup")).and_then(J::as_str).map(String::from);
         if b.is_none() {
             b = st["history"].as_array().and_then(|h| h.last()).and_then(|h| h.get("backup")).and_then(J::as_str).map(String::from);
         }

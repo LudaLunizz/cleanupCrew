@@ -467,6 +467,19 @@ pub fn walk_stats(p: &Path) -> (f64, i64) {
     (if best > 0.0 { best } else { st.mtime() as f64 }, total)
 }
 
+/// A running cargo holds the .cargo-lock in this folder.
+fn lock_held(dir: &Path) -> bool {
+    let Ok(f) = fs::OpenOptions::new().append(true).open(dir.join(".cargo-lock")) else { return false };
+    match f.try_lock() {
+        Ok(()) => {
+            let _ = f.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
 /// True while a cargo build holds a .cargo-lock somewhere in p.
 pub fn cargo_busy(p: &Path) -> bool {
     let mut busy = false;
@@ -475,17 +488,8 @@ pub fn cargo_busy(p: &Path) -> bool {
             dirs.clear();
             return;
         }
-        if files.iter().any(|f| f == ".cargo-lock") {
-            if let Ok(f) = fs::OpenOptions::new().append(true).create(true).open(dir.join(".cargo-lock")) {
-                match f.try_lock() {
-                    Ok(()) => {
-                        let _ = f.unlock();
-                    }
-                    Err(fs::TryLockError::WouldBlock) => busy = true,
-                    // lint-allow(swallowed-error): other lock errors count as not busy so the folder is still listed
-                    Err(_) => {}
-                }
-            }
+        if files.iter().any(|f| f == ".cargo-lock") && lock_held(dir) {
+            busy = true;
         }
         // locks sit in profile folders (debug/, <triple>/release/), never deep
         let depth = dir.strip_prefix(p).map(|r| r.components().count()).unwrap_or(0);
@@ -578,7 +582,7 @@ fn item(path: &Path, size: i64, used: f64, why: &str) -> J {
 }
 
 /// Inside a cargo folder that stays: unused incremental/ entries and older copies of a crate.
-fn cargo_inside(target: &Path, t: f64) -> Vec<J> {
+pub fn cargo_inside(target: &Path, t: f64) -> Vec<J> {
     let unit = Regex::new(r"^(.+)-([0-9a-f]{16})$").unwrap();
     let mut items = vec![];
     for prof in profiles(target) {
@@ -609,9 +613,11 @@ fn cargo_inside(target: &Path, t: f64) -> Vec<J> {
             }
             units.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
             let krate = name.replace('-', "_");
+            let newest = units[0].0;
             for (used, h) in units.iter().skip(1) {
-                // the newest copy always stays
-                if t - used <= OLD_COPY_DAYS * 86400.0 {
+                // the newest copy always stays; one build makes several units of a crate (lib, build
+                // script, its run), so a copy is old only when it is this much older than the newest
+                if newest - used <= OLD_COPY_DAYS * 86400.0 {
                     continue;
                 }
                 for sub in ["deps", "build", ".fingerprint"] {
@@ -759,7 +765,8 @@ fn do_builds_delete() -> Res<String> {
             skipped.push(format!("{} (not a folder cleanupCrew deletes)", p.display()));
             continue;
         }
-        if p.is_dir() && cargo_busy(&p) {
+        // the lock sits in the profile folder: also above incremental/, deps/ and build/ entries
+        if (p.is_dir() && cargo_busy(&p)) || p.ancestors().skip(1).take(3).any(lock_held) {
             skipped.push(format!("{} (building right now)", p.display()));
             continue;
         }

@@ -22,8 +22,8 @@ servers counts as one saved session. The client sends one record per counted ses
 
 - `id`: random install id, 16 lowercase hex characters.
 - `seq`: the record's number in the user's local log (1 to 10^9), unique per install.
-- `day`: the day of the session, from 30 days ago to tomorrow (UTC). The day cap below counts
-  per `day`, so older days are refused: they would let one install get around it.
+- `day`: the day of the session, from 30 days ago to tomorrow (UTC). Older days are refused;
+  the client drops them before it sends.
 - `cycle`: which `/clean` of this install the saving comes from (1 to 10^6).
 - `servers`: MCP servers removed in that cycle (1 to 200); `tools`: their tools (0 to 5000).
 - `tokens`: tokens saved in this session, what Claude Code would really have loaded (0 to 500,000).
@@ -40,12 +40,14 @@ A record is stored once per (`id`, `seq`), so the client can resend its queue sa
 resent record changes nothing, also when its numbers differ.
 
 The Worker cannot tell a real record from a made-up one, so the totals are **estimates**.
-To keep one forged install id from adding without limit, an install is stored for at most
-200 sessions a day. Records over that are dropped without an error; the reply says how
-many in `capped`. Resent records do not count toward the 200. The reply:
+To keep forged install ids from filling the database, it counts new records per day of its
+own clock (UTC), whatever `day` the records carry: one install adds at most 200 sessions a
+day, all installs together at most 5,000. A request that would go over is refused whole with
+429 and a `retry-after` until midnight UTC; the client keeps its queue and sends it again
+later, so nothing is lost. Resent records do not count. The reply:
 
 ```json
-{"ok": true, "received": 2, "new": 2, "capped": 0}
+{"ok": true, "received": 2, "new": 2}
 ```
 
 ### /clear records
@@ -62,8 +64,8 @@ many in `capped`. Resent records do not count toward the 200. The reply:
 - `tokens`: the context the conversation had when `/clear` dropped it (1 to 2,000,000): input,
   cache-read, cache-write and output tokens of its last turn, from Claude Code's transcript.
 
-The same strict whitelist, the same (`id`, `seq`) rule and a separate cap of 200 clears per
-install per day apply. These rows go to their own table, `clears`.
+The same strict whitelist, the same (`id`, `seq`) rule and separate caps (200 clears per
+install, 5,000 in total, per day) apply. These rows go to their own table, `clears`.
 
 `GET /v1/stats` returns public totals only: `installs` (distinct ids over both tables), `sessions`
 (rows), `cycles` (distinct id and cycle), `tokens_saved`, `full_tokens_saved`, `exact_sessions`,
@@ -78,7 +80,9 @@ cached for 300 seconds. Anything else is 404.
 
 ## What it keeps and does not keep
 
-Kept: the random install id, the log number, the day, and the counts above.
+Kept: the random install id, the log number, the day, and the counts above. For the caps,
+the table `added_per_day` keeps today's number of new records per install id; rows of past
+days are deleted.
 
 Not kept: IP address, headers, user agent, server or tool names, paths, GitHub login. The
 code never reads them (the rate limiter uses the IP only as its key), and `observability`
@@ -96,7 +100,7 @@ npx wrangler deploy                            # prints https://cleanup-crew-usa
 ```
 
 To keep your account's ids out of git, put the id in `wrangler.local.toml` instead (listed
-in `.git/info/exclude`) and add `--config wrangler.local.toml` to every wrangler command.
+in the repo's `.gitignore`) and add `--config wrangler.local.toml` to every wrangler command.
 
 Read the numbers yourself:
 
@@ -105,13 +109,16 @@ npx wrangler d1 execute cleanup-crew-usage --remote --command \
   "SELECT day, COUNT(DISTINCT id) AS installs, COUNT(*) AS sessions, SUM(tokens) AS tokens FROM sessions GROUP BY day ORDER BY day DESC LIMIT 14"
 ```
 
-Delete one install's data on request. The id is in both tables (sessions and /clear records),
-so delete from both:
+Delete one install's data on request. The id is in all three tables (sessions, /clear
+records and today's counts), so delete from all three:
 
 ```sh
 npx wrangler d1 execute cleanup-crew-usage --remote --command \
-  "DELETE FROM sessions WHERE id = '<their id>'; DELETE FROM clears WHERE id = '<their id>'"
+  "DELETE FROM sessions WHERE id = '<their id>'; DELETE FROM clears WHERE id = '<their id>'; DELETE FROM added_per_day WHERE id = '<their id>'"
 ```
+
+After an update of the Worker, run `schema.sql` again (the `d1 execute ... --file` line
+above) before `wrangler deploy`: it only adds the tables that are missing.
 
 The totals are kept for up to 5 minutes per Worker instance, so the badges show it after that.
 

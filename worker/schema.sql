@@ -29,3 +29,13 @@ CREATE TABLE IF NOT EXISTS clears (
   PRIMARY KEY (id, seq)
 );
 CREATE INDEX IF NOT EXISTS clears_id_day ON clears (id, day);
+
+-- New records per server day (UTC), per install (id) and for all installs together (id '*'),
+-- so the Worker can refuse a request over the day's room. Rows of past days are deleted.
+CREATE TABLE IF NOT EXISTS added_per_day (
+  day  TEXT NOT NULL,    -- YYYY-MM-DD, the server's day the records came in
+  id   TEXT NOT NULL,    -- random install id (16 hex), or '*' for all installs together
+  kind TEXT NOT NULL,    -- 'sessions' or 'clears'
+  n    INTEGER NOT NULL, -- records stored
+  PRIMARY KEY (day, id, kind)
+);

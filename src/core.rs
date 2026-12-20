@@ -4,6 +4,7 @@ use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeZone};
 use serde_json::{json, Value as J};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -344,7 +345,11 @@ pub fn write_text(path: &Path, text: &str) -> Res<()> {
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, text)?;
+    // a file keeps its own mode; a new one is the user's only (the backups can hold API keys)
+    // lint-allow(result-to-default): a file that cannot be read gets the strictest mode, 0600
+    let mode = fs::metadata(&path).map_or(0o600, |m| m.permissions().mode() & 0o7777);
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?.write_all(text.as_bytes())?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     fs::rename(&tmp, &path)?;
     Ok(())
 }

@@ -10,7 +10,7 @@
 // only data kept is what validate.js lets through: a random install id, a log number,
 // a day and counts.
 
-import { DAY_CLEARS_MAX, DAY_SESSIONS_MAX, MAX_BODY, parseClears, parsePayload } from "./validate.js";
+import { DAY_CLEARS_MAX, DAY_SESSIONS_MAX, DAY_TOTAL_MAX, MAX_BODY, parseClears, parsePayload } from "./validate.js";
 
 // What each POST stores: the table, its columns (in insert order), the parser and the day cap.
 // Table and column names are fixed here, never taken from a request.
@@ -130,68 +130,84 @@ async function receive(request, env, kind) {
   const { rows, error } = kind.parse(body);
   if (error) return json({ ok: false, error }, 400);
 
-  // Per install: which of these seqs are stored already, and how many sessions each day has.
-  // A resent record does not use up the day's room, so a resend of an old queue plus new
-  // records never pushes the new ones over the cap.
-  const known = new Map(); // id -> Set of stored seqs (within this request's range)
-  const room = new Map(); // `${id}|${day}` -> sessions this install may still add that day
-  const byId = new Map();
+  // Which of these seqs are stored already: a resent record is not new and uses no room.
+  // (validate.js allows one install id per request.)
+  const id = rows[0].id;
+  const seqs = rows.map((r) => r.seq);
+  const stored = await env.DB.prepare(`SELECT seq FROM ${kind.table} WHERE id = ?1 AND seq BETWEEN ?2 AND ?3`)
+    .bind(id, Math.min(...seqs), Math.max(...seqs)).all();
+  const seen = new Set((stored.results ?? []).map((x) => x.seq));
+  const fresh = [];
   for (const r of rows) {
-    if (!byId.has(r.id)) byId.set(r.id, []);
-    byId.get(r.id).push(r);
-  }
-  for (const [id, list] of byId) {
-    const seqs = list.map((r) => r.seq);
-    const days = list.map((r) => r.day).sort();
-    const stored = await env.DB.prepare(`SELECT seq FROM ${kind.table} WHERE id = ?1 AND seq BETWEEN ?2 AND ?3`)
-      .bind(id, Math.min(...seqs), Math.max(...seqs)).all();
-    known.set(id, new Set((stored.results ?? []).map((x) => x.seq)));
-    const counts = await env.DB.prepare(
-      `SELECT day, COUNT(*) AS n FROM ${kind.table} WHERE id = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY day`,
-    ).bind(id, days[0], days[days.length - 1]).all();
-    const have = new Map((counts.results ?? []).map((x) => [x.day, x.n]));
-    for (const d of new Set(days)) room.set(`${id}|${d}`, Math.max(kind.dayMax - (have.get(d) ?? 0), 0));
+    if (seen.has(r.seq)) continue; // stored already, or twice in this request
+    seen.add(r.seq);
+    fresh.push(r);
   }
 
-  // One install adds at most kind.dayMax records a day: anyone can post, so this keeps a
-  // forged id from adding without limit. Records over the limit are dropped, not refused: a
-  // real user who sends a long queue never gets an error for it.
-  const statements = [];
-  const insert = insertSql(kind);
-  let capped = 0;
-  for (const r of rows) {
-    const seen = known.get(r.id);
-    if (seen.has(r.seq)) continue; // stored already (or twice in this request): INSERT OR IGNORE, no room used
-    const key = `${r.id}|${r.day}`;
-    if (room.get(key) <= 0) {
-      capped += 1;
-      continue;
+  // Room by the server's day, not the record's: one install adds at most kind.dayMax records a
+  // day, all installs together DAY_TOTAL_MAX. Anyone can post, so this keeps forged ids from
+  // filling D1. A request over the room is refused whole with 429: the client keeps its queue
+  // and sends it again later, so a real user loses nothing.
+  // shortcut: requests at the same moment can pass the room by one request each; a D1-side check if that is ever abused.
+  const today = new Date().toISOString().slice(0, 10);
+  if (fresh.length) {
+    const got = await env.DB.prepare(`SELECT id, n FROM added_per_day WHERE day = ?1 AND kind = ?2 AND id IN (?3, '*')`)
+      .bind(today, kind.table, id).all();
+    const n = new Map((got.results ?? []).map((x) => [x.id, x.n]));
+    const full = (n.get(id) ?? 0) + fresh.length > kind.dayMax ? "this install's" : (n.get("*") ?? 0) + fresh.length > DAY_TOTAL_MAX ? "all installs'" : "";
+    if (full) {
+      const tomorrow = 86_400 - (Math.floor(Date.now() / 1000) % 86_400);
+      return json({ ok: false, error: `${full} room for today is used up: send again tomorrow` }, 429, {
+        "retry-after": String(tomorrow),
+        "cache-control": "no-store",
+      });
     }
-    room.set(key, room.get(key) - 1);
-    seen.add(r.seq);
-    statements.push(env.DB.prepare(insert).bind(...kind.cols.map((c) => r[c])));
   }
+
+  const insert = insertSql(kind);
+  const statements = fresh.map((r) => env.DB.prepare(insert).bind(...kind.cols.map((c) => r[c])));
   let added = 0;
   for (let i = 0; i < statements.length; i += CHUNK) {
     const results = await env.DB.batch(statements.slice(i, i + CHUNK));
     for (const res of results) added += res.meta?.changes ?? 0;
   }
-  if (added) kept = null; // this isolate shows the new rows at once
-  return json({ ok: true, received: rows.length, new: added, capped }, 200, { "cache-control": "no-store" });
+  if (added) {
+    const bump = "INSERT INTO added_per_day (day, id, kind, n) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (day, id, kind) DO UPDATE SET n = n + ?4";
+    await env.DB.batch([
+      env.DB.prepare(bump).bind(today, id, kind.table, added),
+      env.DB.prepare(bump).bind(today, "*", kind.table, added),
+      env.DB.prepare("DELETE FROM added_per_day WHERE day < ?1").bind(today),
+    ]);
+  }
+  if (added && kept) kept = { ...kept, at: 0, pending: undefined }; // read again at once; the old totals stay as the fallback
+  return json({ ok: true, received: rows.length, new: added }, 200, { "cache-control": "no-store" });
 }
 
 // Every GET (stats and 6 badges) needs the totals, three full-table scans. Kept per isolate for
 // CACHE_SECONDS, so a burst of badge hits costs one read, not one per hit: the D1 read quota is
 // shared with the POSTs. (The Cache API does nothing on workers.dev, so it is kept in memory.)
-let kept = null; // { at, env, db, value }
+// A burst that arrives while the read runs waits for that one read (`pending`).
+let kept = null; // { at, env, db, value, pending }
 
 async function totals(env) {
   const at = Date.now();
   const same = kept && (kept.env === env || kept.db === env.DB); // one database: one set of totals
-  if (same && at - kept.at < CACHE_SECONDS * 1000) return kept.value;
-  const value = await readTotals(env);
-  kept = { at, env, db: env.DB, value };
-  return value;
+  if (same && (kept.pending || at - kept.at < CACHE_SECONDS * 1000)) return kept.pending ?? kept.value;
+  const old = same ? kept.value : undefined;
+  const settle = (value) => {
+    if (kept?.pending === pending) kept = { at, env, db: env.DB, value }; // a POST in between reset it: leave it
+    return value;
+  };
+  const pending = readTotals(env).then(settle, (err) => {
+    // D1 down or out of quota: the last totals (read again after CACHE_SECONDS) beat a broken badge
+    if (old === undefined) {
+      if (kept?.pending === pending) kept = null;
+      throw err;
+    }
+    return settle(old);
+  });
+  kept = { at, env, db: env.DB, value: old, pending };
+  return pending;
 }
 
 async function readTotals(env) {
@@ -241,6 +257,17 @@ async function badgeImage(env, which) {
   });
 }
 
+/** The rate limiter's key: an IPv4 address as is, an IPv6 address by its /64 (one client usually has the whole /64). */
+export function rateKey(ip) {
+  if (!ip) return "unknown";
+  if (!ip.includes(":") || ip.includes(".")) return ip;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(8 - h.length - t.length, 0)).fill("0"), ...t];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
+
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
@@ -248,7 +275,7 @@ export default {
       if (request.method !== "POST") return json({ ok: false, error: "POST only" }, 405, { allow: "POST" });
       // Rate limit (see wrangler.toml). The IP is only the key of the limiter; it is never stored here.
       if (env.RATE) {
-        const { success } = await env.RATE.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
+        const { success } = await env.RATE.limit({ key: rateKey(request.headers.get("cf-connecting-ip")) });
         if (!success) return json({ ok: false, error: "slow down" }, 429, { "retry-after": "60" });
       }
       return receive(request, env, pathname === "/v1/usage" ? KINDS.sessions : KINDS.clears);

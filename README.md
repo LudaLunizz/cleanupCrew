@@ -18,7 +18,8 @@ keeps a record of what they would have cost.
 ## What /clean does
 
 1. It lists your own MCP servers: user scope, local scope (every project folder), and the servers
-   in a project's `.mcp.json`.
+   in a project's `.mcp.json` that you approved. A `.mcp.json` server you never approved does not
+   run in Claude Code, so `/clean` does not start it either.
 2. It skips the names on your keep-list.
 3. It starts each remaining server once and asks for its tools (`tools/list`), to measure what the
    server loads into a session.
@@ -71,8 +72,9 @@ The same commands work in a terminal: `cleanup-crew stats`, `cleanup-crew clean 
     starts in, or
   - a session calls an MCP tool of a server that is not on the keep-list. That session does not
     count.
-- Calling a tool of an Anthropic connector, a plugin, or a keep-listed server does **not** end the
-  cycle. Those servers were never removed, so nothing came back. The same goes for a server
+- Calling a tool of an Anthropic connector, a plugin, your IDE's built-in server (`ide`), or a
+  keep-listed server does **not** end the cycle. Those servers were never removed, so nothing
+  came back. The same goes for a server
   `/clean` could not remove (it says "Not removed"): it was never gone.
 - The next `/clean` starts a new cycle at 0. `/clean stats` keeps the earlier cycles.
 
@@ -189,7 +191,8 @@ check it with `sha256sum -c --ignore-missing SHA256SUMS.txt`, then `chmod +x` it
 `install` copies the program to `~/.local/bin/cleanup-crew`. It writes the `/clean` command to
 `~/.claude/commands/clean.md` and adds five hooks to `~/.claude/settings.json`: UserPromptSubmit,
 SessionStart, SessionEnd (which also handles `/clear`), PostToolUse for `mcp__*` tools, and
-PostToolUse for Bash (notes builds). Your own hooks stay as they are. Run `install` again after
+PostToolUse for Bash (notes builds). Your own hooks stay as they are. If you already have a
+`/clean` command of your own, `install` stops and changes nothing. Run `install` again after
 an update to get new hooks.
 Before the change, `settings.json` is backed up as `settings.json.bak-cleanup-crew`. Restart
 Claude Code afterwards.
