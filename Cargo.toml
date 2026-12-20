@@ -4,7 +4,7 @@ version = "0.3.2"
 edition = "2021"
 rust-version = "1.89"
 description = "/clean for Claude Code: removes your own MCP servers and counts the tokens it saves"
-license = "MIT"
+license = "GPL-3.0-only"
 publish = false
 
 [[bin]]

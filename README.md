@@ -252,4 +252,4 @@ cd worker && npm test                       # the Worker, on node:sqlite
 
 Copyright © 2026 LudaLunizz.
 
-MIT
+cleanupCrew is licensed under the GNU General Public License v3.0 only (GPL-3.0-only, see [LICENSE](LICENSE)). It comes with no warranty.
