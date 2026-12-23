@@ -11,6 +11,8 @@ that saves in every session afterwards. It also counts the context every `/clear
 can move or delete the files of the session `/clear` leaves behind, and it finds the leftover
 build files of your projects (`/clean builds`).
 
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LudaLunizz/cleanupCrew/main/assets/demo-dark.gif"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/LudaLunizz/cleanupCrew/main/assets/demo-light.gif"><img src="https://raw.githubusercontent.com/LudaLunizz/cleanupCrew/main/assets/demo-dark.gif" width="860" alt="cleanup-crew: /clean dry run, clean, stats after 12 sessions, restore"></picture></p>
+
 Every MCP server you set up puts its tools into every Claude Code session, also when you don't use
 them. After a session that needed a few servers, `/clean` takes them all out again in one step and
 keeps a record of what they would have cost.
