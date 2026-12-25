@@ -507,6 +507,9 @@ fn using_an_mcp_tool_ends_the_cycle_and_uncounts_that_session() {
     }
     fx.hook("tool-use", json!({"session_id": SID2, "tool_name": "Read"}));
     assert!(fx.state()["cycle"].is_object());
+    // the /clean session itself still has the servers loaded: its MCP calls end nothing
+    fx.hook("tool-use", json!({"session_id": SID, "tool_name": "mcp__github__tool_0"}));
+    assert!(fx.state()["cycle"].is_object(), "a call in the /clean session must not end the cycle");
     fx.hook("tool-use", json!({"session_id": SID2, "tool_name": "mcp__github__tool_0"}));
     let st = fx.state();
     assert!(st["cycle"].is_null());
@@ -928,6 +931,32 @@ fn the_bash_hook_notes_builds_and_leftovers_are_listed_then_deleted() {
     assert!(!gone.join("node_modules").exists() && !live.join("node_modules").exists());
     assert!(gone.exists(), "only the build folder goes, never the project");
     assert!(fx.run(&["builds", "delete"]).contains("no list from the last hour"));
+}
+
+#[test]
+fn a_gone_project_s_build_folder_waits_a_day_and_a_misread_cd_notes_nothing() {
+    let fx = Fx::new();
+    let work = fx.home.join("work");
+    let (proj, out) = (work.join("p"), work.join("out"));
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("CMakeCache.txt"), "x").unwrap();
+    fx.hook("bash", json!({"session_id": SID, "cwd": proj.to_string_lossy(), "tool_input": {"command": format!("cmake -S . -B {}", out.display())}}));
+    // the hook's cwd is already where `cd sub` went: sub/sub is not there, so nothing is noted
+    fs::create_dir_all(proj.join("sub")).unwrap();
+    fx.hook("bash", json!({"session_id": SID, "cwd": proj.join("sub").to_string_lossy(), "tool_input": {"command": "cd sub && npm install"}}));
+    assert!(fx.run(&["builds", "tracked"]).contains("1 project(s) noted"));
+    fs::remove_dir_all(&proj).unwrap();
+    old_time(&out.join("CMakeCache.txt"), 0); // used today: maybe built from a terminal
+    assert!(fx.run(&["builds"]).contains("nothing left over"));
+    old_time(&out.join("CMakeCache.txt"), 2);
+    let list = fx.reason("/clean builds");
+    assert!(list.contains("1 leftover(s)") && list.contains("its project folder is gone"), "{list}");
+    // the list was shown in session SID: a delete elsewhere does not take it
+    assert!(fx.run(&["builds", "delete"]).contains("made in another session"));
+    assert!(out.exists());
+    assert!(fx.reason("/clean builds delete").contains("deleted 1"));
+    assert!(!out.exists());
 }
 
 #[test]

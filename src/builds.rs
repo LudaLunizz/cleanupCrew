@@ -9,6 +9,7 @@ use crate::counting::rm;
 use regex::Regex;
 use serde_json::{json, Value as J};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const INCR_DAYS: f64 = 2.0; // cargo incremental/ entries unused this long
 const OLD_COPY_DAYS: f64 = 3.0; // older copies of the same crate in a cargo target folder, unused this long
+const GONE_SECS: f64 = 24.0 * 3600.0; // a folder whose project is gone is left over once unused this long
 const ACTIVE_SECS: f64 = 600.0; // anything written in the last 10 minutes is a build in progress
 const PLAN_TTL: f64 = 3600.0; // `/clean builds delete` only deletes a list shown in the last hour
 const TRACK_MAX: usize = 500; // projects kept in builds.json (the oldest go first)
@@ -268,7 +270,7 @@ fn cargo_dirs(project: &str, b: &Build) -> (String, Vec<String>) {
     for (k, v) in &b.env {
         cmd.env(k, v);
     }
-    let mut target_env = b.env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR").map(|(_, v)| v.clone()).or_else(|| env("CARGO_TARGET_DIR"));
+    let mut target_env = b.env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR").map(|(_, v)| v.clone()).or_else(|| env("CARGO_TARGET_DIR")).map(|v| abs_in(&v, &b.cwd));
     if let Some(td) = opt(&b.args, &["--target-dir"]) {
         let t = abs_in(&td, &b.cwd);
         cmd.env("CARGO_TARGET_DIR", &t);
@@ -301,7 +303,8 @@ fn cargo_dirs(project: &str, b: &Build) -> (String, Vec<String>) {
     .unwrap_or_else(|| json!({}));
     let root = meta.get("workspace_root").filter(|v| v.truthy()).map(py_str).unwrap_or_else(|| project.to_string());
     let mut dirs: Vec<String> = ["target_directory", "build_directory"].iter().filter_map(|k| meta.get(*k).filter(|v| v.truthy()).map(py_str)).collect();
-    if dirs.is_empty() {
+    // a $VAR the hook cannot expand: where cargo wrote is not known, so nothing is noted
+    if dirs.is_empty() && !target_env.as_ref().is_some_and(|t| t.contains('$')) {
         dirs = vec![target_env.unwrap_or_else(|| format!("{root}/target"))];
     }
     dirs.sort();
@@ -372,20 +375,33 @@ pub fn track_builds(command: &str, cwd: &str) -> Res<usize> {
         return Ok(0);
     }
     let t = now();
-    with_builds(|data| {
-        for b in &found {
+    // resolved before the lock: cargo metadata can take seconds, and other sessions' hooks wait on it
+    let seen = peek_own_json(&data_dir().join("builds.json"));
+    let resolved: Vec<(Option<String>, String, Vec<String>)> = found
+        .iter()
+        .map(|b| {
             // cargo metadata takes a moment: ask it once a day per project, unless the command
             // points cargo somewhere else (--target-dir, --manifest-path, CARGO_TARGET_DIR=)
             let mut known: Option<String> = None;
             if b.tool == "cargo" && opt(&b.args, &["--target-dir", "--manifest-path"]).is_none() && !b.env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
-                known = data["projects"].as_object().into_iter().flatten().find(|(k, v)| {
+                known = seen["projects"].as_object().into_iter().flatten().find(|(k, v)| {
                     v.gs("tool") == "cargo" && t - v.gf("resolved") < RESOLVE_EVERY && (b.cwd == **k || b.cwd.starts_with(&format!("{k}/")))
                 }).map(|(k, _)| k.clone());
             }
             let (project, outs) = match &known {
-                Some(k) => (k.clone(), data["projects"][k].ga("outputs").iter().map(py_str).collect()),
+                Some(k) => (k.clone(), seen["projects"][k].ga("outputs").iter().map(py_str).collect()),
                 None => build_outputs(b),
             };
+            (known, project, outs)
+        })
+        .collect();
+    with_builds(|data| {
+        for (b, (known, project, outs)) in found.iter().zip(resolved) {
+            // a folder that is not there is a misread command (the hook's cwd is already where a
+            // `cd` went, so a relative cd is applied twice): noted, it would look "gone" at once
+            if !Path::new(&project).is_dir() {
+                continue;
+            }
             let projects = data["projects"].as_object_mut().unwrap();
             let e = projects.entry(project).or_insert_with(|| json!({"tool": b.tool, "first": t, "builds": 0, "outputs": []}));
             e["last"] = json!(t);
@@ -418,14 +434,15 @@ fn ftime(m: &fs::Metadata) -> f64 {
 
 /// os.walk, top down: `visit(dir, dirs, files)` may remove names from `dirs` to prune. Symlinks
 /// to folders are listed in `dirs` but not entered.
-type Visit<'a> = dyn FnMut(&Path, &mut Vec<String>, &[String]) + 'a;
+/// Names stay OsString: a lossy name that is not UTF-8 would point at another path.
+type Visit<'a> = dyn FnMut(&Path, &mut Vec<OsString>, &[OsString]) + 'a;
 
 pub fn walk(top: &Path, visit: &mut Visit) {
     // lint-allow(swallowed-error): an unreadable folder is skipped like a missing one so the walk goes on
     let Ok(rd) = fs::read_dir(top) else { return };
     let (mut dirs, mut files) = (vec![], vec![]);
     for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = e.file_name();
         if e.path().is_dir() {
             dirs.push(name);
         } else {
@@ -496,7 +513,7 @@ pub fn cargo_busy(p: &Path) -> bool {
         if depth >= 3 {
             dirs.clear();
         } else {
-            dirs.retain(|d| !["deps", "build", ".fingerprint", "incremental"].contains(&d.as_str()));
+            dirs.retain(|d| !in_list(d, &["deps", "build", ".fingerprint", "incremental"]));
         }
     });
     busy
@@ -539,6 +556,10 @@ pub fn unsafe_target(p: &Path) -> bool {
     r.parent().is_none() || r == h || h.starts_with(&r) || r == resolve(&claude_dir()) || r.components().count() < 3 || p.is_symlink() || r.join(".git").exists() // a repo is never a build folder
 }
 
+fn in_list(name: &OsString, list: &[&str]) -> bool {
+    name.to_str().is_some_and(|n| list.contains(&n))
+}
+
 /// Build folders under a picked folder (the picked folder itself is never one of them).
 fn scan_folder(base: &Path) -> Vec<PathBuf> {
     let mut found = vec![];
@@ -553,7 +574,7 @@ fn scan_folder(base: &Path) -> Vec<PathBuf> {
             }
             if build_kind(&p).is_some() {
                 found.push(p);
-            } else if p.join("CACHEDIR.TAG").exists() || NO_DESCEND.contains(&d.as_str()) {
+            } else if p.join("CACHEDIR.TAG").exists() || in_list(d, &NO_DESCEND) {
                 continue; // a tool's own cache (cargo registry, Gradle caches, toolchains): not ours
             } else if depth + 1 < SCAN_DEPTH {
                 keep.push(d.clone());
@@ -572,7 +593,7 @@ fn profiles(target: &Path) -> Vec<PathBuf> {
         if dirs.iter().any(|d| d == ".fingerprint") {
             out.push(dir.to_path_buf());
         }
-        dirs.retain(|d| rel < 3 && !["deps", "build", ".fingerprint", "incremental"].contains(&d.as_str()));
+        dirs.retain(|d| rel < 3 && !in_list(d, &["deps", "build", ".fingerprint", "incremental"]));
     });
     out
 }
@@ -674,10 +695,12 @@ pub fn find_leftovers(cfg: &Config) -> (Vec<J>, Vec<String>) {
             }
         }
     }
+    let picked: Vec<String> = cfg.build_folders.iter().map(|f| normpath(f)).collect();
     let mut items: Vec<J> = vec![];
     for c in &candidates {
         let p = Path::new(c);
-        if !p.is_dir() || unsafe_target(p) {
+        // relative: it would point wherever this runs; a picked folder is only ever trimmed
+        if !p.is_absolute() || picked.contains(c) || !p.is_dir() || unsafe_target(p) {
             continue;
         }
         let Some(kind) = build_kind(p) else { continue }; // a recorded folder that no longer looks like a build folder: leave it
@@ -691,8 +714,10 @@ pub fn find_leftovers(cfg: &Config) -> (Vec<J>, Vec<String>) {
             notes.push(format!("written in the last {} minutes, skipped: {c}", ACTIVE_SECS as i64 / 60));
             continue;
         }
-        // left over only when every project that builds into it is gone
-        let gone = !owners.is_empty() && owners.iter().all(|o| !Path::new(o).exists() && Path::new(o).parent().is_some_and(Path::is_dir));
+        // left over only when every project that builds into it is gone, and it was not used for a
+        // day (a project built from a terminal is not noted). An empty parent may be an unmounted drive.
+        let parent_there = |o: &Path| o.parent().is_some_and(|d| fs::read_dir(d).is_ok_and(|mut e| e.next().is_some()));
+        let gone = t - used > GONE_SECS && !owners.is_empty() && owners.iter().all(|o| !Path::new(o).exists() && parent_there(Path::new(o)));
         let why = if gone {
             format!("its project folder is gone ({})", owners.join(", "))
         } else if t - used > days * 86400.0 {
@@ -720,11 +745,11 @@ fn plan_path() -> PathBuf {
     data_dir().join("builds-plan.json")
 }
 
-fn do_builds_list() -> Res<String> {
+fn do_builds_list(session_id: &str) -> Res<String> {
     let cfg = Config::load()?;
     let (items, notes) = find_leftovers(&cfg);
     let total: i64 = items.iter().map(|i| i.gi("size")).sum();
-    write_json(&plan_path(), &json!({"made": now(), "items": items}))?;
+    write_json(&plan_path(), &json!({"made": now(), "session": session_id, "items": items}))?;
     let tracked = peek_own_json(&data_dir().join("builds.json")).get("projects").is_some_and(J::truthy);
     if cfg.build_folders.is_empty() && !tracked {
         return Ok("cleanupCrew builds: no builds noted yet and no folder picked. Pick the folder your build files are in: /clean builds folder PATH".into());
@@ -750,10 +775,14 @@ fn do_builds_list() -> Res<String> {
     Ok(lines.join("\n"))
 }
 
-fn do_builds_delete() -> Res<String> {
+fn do_builds_delete(session_id: &str) -> Res<String> {
     let plan = read_json(&plan_path(), json!({}))?;
     if !plan.truthy() || now() - plan.gf("made") > PLAN_TTL {
         return Ok("cleanupCrew builds: no list from the last hour. Run /clean builds first, check it, then delete.".into());
+    }
+    // one plan file for all sessions: delete only the list this session showed
+    if plan.gs("session") != session_id {
+        return Ok("cleanupCrew builds: the last list was made in another session. Run /clean builds here first, check it, then delete.".into());
     }
     let (mut freed, mut done, mut skipped) = (0i64, 0i64, vec![]);
     for i in plan.ga("items") {
@@ -761,7 +790,7 @@ fn do_builds_delete() -> Res<String> {
         if !p.exists() {
             continue;
         }
-        if unsafe_target(&p) {
+        if !p.is_absolute() || unsafe_target(&p) {
             skipped.push(format!("{} (not a folder cleanupCrew deletes)", p.display()));
             continue;
         }
@@ -874,12 +903,12 @@ fn do_builds_tracked() -> Res<String> {
     Ok(lines.join("\n"))
 }
 
-pub fn do_builds(rest: &[String]) -> Res<String> {
+pub fn do_builds(rest: &[String], session_id: &str) -> Res<String> {
     let sub = rest.first().map(String::as_str).unwrap_or("");
     let arg = rest.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
     match sub {
-        "" | "list" | "dry" => do_builds_list(),
-        "delete" => do_builds_delete(),
+        "" | "list" | "dry" => do_builds_list(session_id),
+        "delete" => do_builds_delete(session_id),
         "folder" => do_builds_folder(&arg, /* add = */ true),
         "unfolder" | "forget" => do_builds_folder(&arg, /* add = */ false),
         "days" => do_builds_days(&arg),

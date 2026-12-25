@@ -58,7 +58,7 @@ Code works: a running process keeps the servers it started with.
 | `/clean share on\|off` | Opt-in anonymous counts for the public badges |
 | `/clean send` | Send the waiting anonymous counts now (with sharing on) |
 | `/clean builds` | List leftover build files and what deleting them frees (deletes nothing) |
-| `/clean builds delete` | Delete the list `/clean builds` showed (within an hour) |
+| `/clean builds delete` | Delete the list `/clean builds` showed (within an hour, same session) |
 | `/clean builds folder PATH` | Pick a folder your build files are in (`/clean builds folder` shows them) |
 | `/clean builds unfolder PATH` | Stop searching that folder |
 | `/clean builds days N` | Build files unused this many days count as left over (default 14) |
@@ -163,15 +163,16 @@ caches. cleanupCrew follows the builds so it knows what can go.
 
 Left over is:
 
-- a build folder whose project folder is gone (only if the folder above it is still there, so a
-  drive that is not mounted does not count as gone). A folder several projects build into (one
-  `CARGO_TARGET_DIR` for all) counts only when all of them are gone;
+- a build folder whose project folder is gone and that was not used for a day (only if the
+  folder above it is still there and not empty, so a drive that is not mounted does not count as
+  gone). A folder several projects build into (one `CARGO_TARGET_DIR` for all) counts only when
+  all of them are gone;
 - a build folder with no file built or read for 14 days (`/clean builds days N`);
 - inside a cargo folder that stays: `incremental/` data unused for 2 days, and older copies of a
   crate (the newest copy always stays) unused for 3 days.
 
 `/clean builds` only lists. It shows the biggest ones, the total, and saves the list.
-`/clean builds delete` deletes that list, and only within an hour. It checks each entry again
+`/clean builds delete` deletes that list, only within an hour and only in the session that showed it. It checks each entry again
 first and skips anything used since the list was made, anything a running cargo build has
 locked, and anything written in the last 10 minutes. `/`, your home folder, the Claude folder
 and any folder with `.git` in it are never deleted; a folder with `CMakeLists.txt` is a source

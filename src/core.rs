@@ -591,6 +591,18 @@ impl Lock {
         f.lock()?;
         Ok(Lock { _file: f })
     }
+
+    /// The lock, or None at once when another process holds it.
+    pub fn try_take(name: &str) -> Res<Option<Lock>> {
+        let d = data_dir();
+        fs::create_dir_all(&d)?;
+        let f = fs::OpenOptions::new().create(true).write(true).truncate(true).open(d.join(name))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(Lock { _file: f })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
 }
 
 /// Run `f` on the state file, locked; the state is written back afterwards.

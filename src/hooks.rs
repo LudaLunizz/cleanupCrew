@@ -26,7 +26,7 @@ pub fn handle_command(args: &[String], session_id: &str) -> Res<String> {
         "files" => do_files(&first),
         "folder" => do_folder(&rest.join(" ")),
         "send" => do_send(rest.iter().any(|a| a == "--dry-run")),
-        "builds" => do_builds(rest),
+        "builds" => do_builds(rest, session_id),
         _ => Ok("cleanupCrew commands: /clean, /clean dry, /clean stats, /clean restore [NAME|all], /clean keep [NAME...], /clean unkeep NAME..., /clean files off|move|delete, /clean folder PATH, /clean share on|off, /clean send, /clean builds [delete | folder PATH | unfolder PATH | days N | tracked]".into()),
     }
 }
@@ -135,8 +135,11 @@ fn run_hook(event: &str) -> Res<()> {
                 let server = rest.split("__").next().unwrap_or("");
                 if !protected_tool(server, &Config::load()?.keep) {
                     with_state(|st| {
-                        let left: Vec<String> = st["cycle"].ga("left").iter().map(|e| norm(&e.gs("name"))).collect();
-                        if st["cycle"].truthy() && !left.iter().any(|l| l == server) {
+                        let c = &st["cycle"];
+                        let left: Vec<String> = c.ga("left").iter().map(|e| norm(&e.gs("name"))).collect();
+                        // the /clean session and the ones started before it still have the servers loaded
+                        let old = c.get("start_session").and_then(J::as_str) == Some(sid.as_str()) || c.ga("skipped").iter().any(|x| x.as_str() == Some(sid.as_str()));
+                        if c.truthy() && !old && !left.iter().any(|l| l == server) {
                             uncount_session(st, &sid);
                             end_cycle(st, &format!("MCP tool used: {name}"));
                         }

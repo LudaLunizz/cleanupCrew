@@ -2,7 +2,7 @@
 
 use crate::builds::*;
 use crate::core::*;
-use crate::counting::{etime_seconds, valid_sid};
+use crate::counting::{context_size, etime_seconds, valid_sid};
 use crate::mcp::{cost_of, origin, sse_events};
 use crate::servers::{expand_str, norm, protected_tool};
 use serde_json::json;
@@ -176,4 +176,19 @@ fn write_text_never_follows_a_link_at_its_temp_name() {
     write_text(&dir.path().join("out.json"), "{}").unwrap();
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
     assert_eq!(std::fs::read_to_string(dir.path().join("out.json")).unwrap(), "{}");
+}
+
+#[test]
+fn a_clear_right_after_compact_counts_what_the_compaction_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = dir.path().join("t.jsonl");
+    let turn = json!({"type": "assistant", "message": {"usage": {"input_tokens": 165_000, "output_tokens": 728}}});
+    let compact = json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 165_728, "postTokens": 8_986}});
+    let user = json!({"type": "user", "message": {"content": "hi"}});
+    std::fs::write(&t, format!("{turn}\n{compact}\n{user}\n")).unwrap();
+    assert_eq!(context_size(&t), 8_986);
+    // a turn after the compaction is what counts again
+    let after = json!({"type": "assistant", "message": {"usage": {"input_tokens": 9_000, "output_tokens": 100}}});
+    std::fs::write(&t, format!("{turn}\n{compact}\n{user}\n{after}\n")).unwrap();
+    assert_eq!(context_size(&t), 9_100);
 }
