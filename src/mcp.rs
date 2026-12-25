@@ -414,6 +414,10 @@ impl SseSession {
             let (event, data) = me.next(deadline)?;
             if event == "endpoint" {
                 me.endpoint = join_url(&url, data.trim());
+                // the config's headers (API keys) go to the endpoint: only on the server's own host
+                if origin(&me.endpoint) != origin(&url) {
+                    return merr(format!("its endpoint is on another host ({}): not followed", netloc(&me.endpoint)));
+                }
                 return Ok(me);
             }
         }
@@ -427,6 +431,12 @@ impl SseSession {
             Err(RecvTimeoutError::Timeout) => merr("no answer in time"),
         }
     }
+}
+
+/// scheme://host[:port], lower case.
+pub fn origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or("")).to_lowercase()
 }
 
 /// urllib.parse.urljoin for the endpoint an SSE server announces.

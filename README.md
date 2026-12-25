@@ -21,13 +21,16 @@ keeps a record of what they would have cost.
 
 1. It lists your own MCP servers: user scope, local scope (every project folder), and the servers
    in a project's `.mcp.json` that you approved. A `.mcp.json` server you never approved does not
-   run in Claude Code, so `/clean` does not start it either.
+   run in Claude Code, so `/clean` does not start it either. In a folder you never trusted (Claude
+   Code's trust prompt, for it or a folder above it), `.mcp.json` is left alone.
 2. It skips the names on your keep-list.
 3. It starts each remaining server once and asks for its tools (`tools/list`), to measure what the
    server loads into a session.
 4. It backs up each definition, then removes it with `claude mcp remove`. Servers from a
    `.mcp.json` are switched off in that project's `.claude/settings.local.json`. The file itself,
-   which the whole team shares, is not edited.
+   which the whole team shares, is not edited. A server whose name has characters other than
+   letters, digits, `-` and `_` is not removed: `claude mcp add-json` refuses such a name, so it
+   could not be put back.
 5. It starts a new count (a *cycle*) at 0.
 
 `/clean` runs in a hook, so the command and its report cost **0 tokens**: the prompt never
@@ -47,7 +50,7 @@ Code works: a running process keeps the servers it started with.
 | `/clean` | Remove the servers and start a new cycle |
 | `/clean dry` | Show what would go and what it costs, change nothing |
 | `/clean stats` | The current cycle and the totals |
-| `/clean restore` | Put back everything the last `/clean` removed (`/clean restore NAME` for one) |
+| `/clean restore` | Put back everything the last `/clean` removed (`/clean restore NAME` for one, also from an earlier `/clean`) |
 | `/clean keep NAME` | Never remove this server (`/clean keep` shows the list) |
 | `/clean unkeep NAME` | Take it off the keep-list |
 | `/clean files off\|move\|delete` | What `/clear` does with the files of the session it leaves (default `off`) |

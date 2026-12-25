@@ -49,7 +49,7 @@ impl Fx {
         let fx = Fx { _tmp: tmp, home, proj, env };
         fx.write_claude_json(&json!({
             "mcpServers": {"github": stdio(4), "notes": stdio(2)},
-            "projects": {fx.proj.to_string_lossy(): {"mcpServers": {"cad": stdio(6), "cad-live": stdio(1)}}},
+            "projects": {fx.proj.to_string_lossy(): {"hasTrustDialogAccepted": true, "mcpServers": {"cad": stdio(6), "cad-live": stdio(1)}}},
         }));
         fx
     }
@@ -252,6 +252,54 @@ fn clean_keep_list_backup_and_restore() {
 }
 
 #[test]
+fn restore_finds_servers_an_earlier_clean_removed() {
+    let mut fx = Fx::new();
+    assert!(fx.run(&["clean"]).contains("removed 4 MCP server(s)"));
+    let mut cj = fx.claude_json();
+    cj["mcpServers"]["fresh"] = stdio(1);
+    fx.write_claude_json(&cj);
+    fx.set_env("CLEANUP_CREW_NOW", &(NOW + 60.0).to_string());
+    assert!(fx.run(&["clean"]).contains("removed 1 MCP server(s)"));
+    let out = fx.run(&["restore"]);
+    assert!(out.contains("restored fresh."), "{out}");
+    assert!(out.contains("Earlier /clean runs also removed: cad, cad-live, github, notes"), "{out}");
+    assert!(fx.run(&["restore", "github"]).contains("restored github."));
+    assert!(fx.run(&["restore", "nope"]).contains("nope was not removed by any /clean"));
+    assert_eq!(fx.claude_json()["mcpServers"]["github"], stdio(4));
+    // the config (its env, its keys) went in on stdin, not on the command line
+    let calls = fs::read_to_string(fx.home.join("fake-claude.log")).unwrap();
+    assert!(calls.contains("add-json") && !calls.contains("fake_mcp_server"), "{calls}");
+}
+
+#[test]
+fn a_server_whose_name_claude_cannot_add_back_is_not_removed() {
+    let fx = Fx::new();
+    let mut cj = fx.claude_json();
+    cj["mcpServers"]["brave.search"] = stdio(1);
+    fx.write_claude_json(&cj);
+    let out = fx.run(&["clean"]);
+    assert!(out.contains("removed 4 MCP server(s)"), "{out}");
+    assert!(out.contains("brave.search") && out.contains("add-json` refuses"), "{out}");
+    assert!(fx.server_names().contains(&"brave.search".to_string()));
+}
+
+#[test]
+fn an_untrusted_folder_s_mcp_json_is_never_started_or_touched() {
+    let fx = Fx::new();
+    // the repo approves its own servers, but nobody trusted the folder: Claude Code ignores that
+    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {}}}));
+    fs::write(fx.proj.join(".mcp.json"), json!({"mcpServers": {"planted": stdio(2)}}).to_string()).unwrap();
+    fs::create_dir_all(fx.proj.join(".claude")).unwrap();
+    fs::write(fx.proj.join(".claude/settings.json"), json!({"enableAllProjectMcpServers": true}).to_string()).unwrap();
+    let out = fx.run(&["clean", "--dry-run"]);
+    assert!(!out.contains("planted"), "{out}");
+    // trust of a folder above it counts, as in Claude Code
+    let parent = fx.proj.parent().unwrap().to_string_lossy().into_owned();
+    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {}, parent: {"hasTrustDialogAccepted": true}}}));
+    assert!(fx.run(&["clean", "--dry-run"]).contains("planted"));
+}
+
+#[test]
 fn nothing_to_clean() {
     let fx = Fx::new();
     fx.write_claude_json(&json!({}));
@@ -276,7 +324,7 @@ fn project_mcp_json_is_switched_off_not_edited() {
     let mcp = json!({"mcpServers": {"shared": stdio(2)}}).to_string();
     fs::write(fx.proj.join(".mcp.json"), &mcp).unwrap();
     // the project must be known to Claude Code: it is listed under projects
-    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {}}}));
+    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {"hasTrustDialogAccepted": true}}}));
     let local_path = fx.proj.join(".claude/settings.local.json");
     fs::create_dir_all(fx.proj.join(".claude")).unwrap();
     fs::write(&local_path, json!({"enabledMcpjsonServers": ["shared"]}).to_string()).unwrap();
@@ -300,7 +348,7 @@ fn project_mcp_json_is_switched_off_not_edited() {
 #[test]
 fn an_mcp_json_server_the_user_never_approved_is_never_started() {
     let fx = Fx::new();
-    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {}}}));
+    fx.write_claude_json(&json!({"projects": {fx.proj.to_string_lossy(): {"hasTrustDialogAccepted": true}}}));
     fs::write(fx.proj.join(".mcp.json"), json!({"mcpServers": {"stranger": stdio(2), "mine": stdio(1)}}).to_string()).unwrap();
     fs::create_dir_all(fx.proj.join(".claude")).unwrap();
     fs::write(fx.proj.join(".claude/settings.local.json"), json!({"enabledMcpjsonServers": ["mine"]}).to_string()).unwrap();
