@@ -344,12 +344,24 @@ pub fn write_text(path: &Path, text: &str) -> Res<()> {
         fs::create_dir_all(parent)?;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     // a file keeps its own mode; a new one is the user's only (the backups can hold API keys)
     // lint-allow(result-to-default): a file that cannot be read gets the strictest mode, 0600
     let mode = fs::metadata(&path).map_or(0o600, |m| m.permissions().mode() & 0o7777);
-    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?.write_all(text.as_bytes())?;
+    // a new name only (O_EXCL): a link planted at the temp name is never followed
+    let (tmp, mut f) = (0u32..)
+        .map(|n| {
+            let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+            (fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp), tmp)
+        })
+        .find_map(|(r, tmp)| match r {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            r => Some(r.map(|f| (tmp, f))),
+        })
+        .expect("an endless range finds a free name")?;
+    f.write_all(text.as_bytes())?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    // on disk before the rename: a crash must not leave an empty backup of a removed server
+    f.sync_all()?;
     fs::rename(&tmp, &path)?;
     Ok(())
 }
@@ -521,6 +533,12 @@ impl Config {
         } else {
             expanduser(&self.clear_folder)
         }
+    }
+
+    /// Load for a change that is saved afterwards: two sessions changing it at once would lose one change.
+    pub fn load_locked() -> Res<(Config, Lock)> {
+        let lock = Lock::take(".config-lock")?;
+        Ok((Config::load()?, lock))
     }
 
     pub fn save(&self) -> Res<()> {

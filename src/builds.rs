@@ -800,7 +800,7 @@ fn do_builds_delete() -> Res<String> {
 }
 
 fn do_builds_folder(arg: &str, add: bool) -> Res<String> {
-    let mut cfg = Config::load()?;
+    let (mut cfg, _lock) = Config::load_locked()?;
     if arg.is_empty() {
         if cfg.build_folders.is_empty() {
             return Ok("cleanupCrew builds: no folder picked. Add one: /clean builds folder PATH".into());
@@ -836,7 +836,7 @@ fn do_builds_folder(arg: &str, add: bool) -> Res<String> {
 }
 
 fn do_builds_days(arg: &str) -> Res<String> {
-    let mut cfg = Config::load()?;
+    let (mut cfg, _lock) = Config::load_locked()?;
     if arg.is_empty() {
         return Ok(format!("cleanupCrew builds: build files count as left over after {} unused days.", cfg.build_days));
     }

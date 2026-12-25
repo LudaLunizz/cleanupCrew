@@ -6,6 +6,7 @@ use crate::mcp::*;
 use crate::servers::*;
 use serde_json::{json, Value as J};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -106,7 +107,11 @@ pub fn do_clean(session_id: &str, dry_run: bool) -> Res<String> {
     for (i, (s, c)) in targets.iter().zip(&costs).enumerate() {
         let entry = json!({"name": s.name, "scope": s.scope, "project": s.project, "config": s.config,
                            "tools": c.tools, "full": c.full, "names": c.names, "error": c.error});
-        write_json(&backup.join(format!("{i:02}-{}-{}.json", s.scope, norm(&s.name))), &entry)?;
+        if let Err(e) = write_json(&backup.join(format!("{i:02}-{}-{}.json", s.scope, norm(&s.name))), &entry) {
+            // never remove a server whose way back was not written
+            failed.push((s, format!("its backup could not be written ({e}): not touched")));
+            continue;
+        }
         // one server (a broken settings.local.json, say) must not stop /clean halfway: the ones
         // removed before it would be gone without a cycle
         let why = remove(s).unwrap_or_else(|e| e.to_string());
@@ -220,20 +225,24 @@ pub fn do_restore(which: &str) -> Res<String> {
         }
         b
     })?;
-    let Some(backup) = backup.filter(|b| is_dir(b)) else { return Ok("cleanupCrew: no /clean to undo.".into()) };
-    let mut files: Vec<_> = std::fs::read_dir(&backup)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-    files.sort();
-    let mut entries: Vec<J> = vec![];
-    for p in files {
-        let e = peek_own_json(&p);
-        if e.get("name").is_some_and(J::is_string) && matches!(e.gs("scope").as_str(), "user" | "local" | "project") && e.get("config").is_some_and(J::is_object) {
-            entries.push(e);
-        }
+    let backup = backup.filter(|b| is_dir(b));
+    let one = !which.is_empty() && which != "all";
+    if backup.is_none() && !one {
+        return Ok("cleanupCrew: no /clean to undo.".into());
     }
-    if !which.is_empty() && which != "all" {
+    let mut entries = backup.as_deref().map(|b| backup_entries(Path::new(b))).unwrap_or_default();
+    // every backup, newest first: a later /clean that removed other servers hides the older ones
+    let mut older: Vec<PathBuf> = std::fs::read_dir(removed_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    older.sort();
+    older.reverse();
+    older.retain(|d| backup.as_deref() != Some(&*d.to_string_lossy()));
+    if one {
         entries.retain(|e| e.gs("name") == which);
         if entries.is_empty() {
-            return Ok(format!("cleanupCrew: {which} was not removed by the last /clean."));
+            entries = older.iter().map(|d| backup_entries(d).into_iter().filter(|e| e.gs("name") == which).collect::<Vec<_>>()).find(|e| !e.is_empty()).unwrap_or_default();
+        }
+        if entries.is_empty() {
+            return Ok(format!("cleanupCrew: {which} was not removed by any /clean."));
         }
     }
     let present: Vec<(String, String, Option<String>)> = find_servers()?.into_iter().map(|s| (s.name, s.scope, s.project)).collect();
@@ -259,11 +268,30 @@ pub fn do_restore(which: &str) -> Res<String> {
     if !done.is_empty() {
         out.push("They load again from the next session; the count stopped (the next /clean starts at 0).".into());
     }
+    if !one {
+        let names: BTreeSet<String> = entries.iter().map(|e| e.gs("name")).collect();
+        let present_names: BTreeSet<&str> = present.iter().map(|k| k.0.as_str()).collect();
+        let hidden: BTreeSet<String> = older.iter().flat_map(|d| backup_entries(d)).map(|e| e.gs("name")).filter(|n| !names.contains(n) && !present_names.contains(n.as_str())).collect();
+        if !hidden.is_empty() {
+            out.push(format!("Earlier /clean runs also removed: {} (/clean restore NAME puts one back).", hidden.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+    }
     Ok(out.join("\n"))
 }
 
+/// The server definitions in one /clean backup folder, in the order they were removed.
+fn backup_entries(dir: &Path) -> Vec<J> {
+    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| peek_own_json(p))
+        .filter(|e| e.get("name").is_some_and(J::is_string) && matches!(e.gs("scope").as_str(), "user" | "local" | "project") && e.get("config").is_some_and(J::is_object))
+        .collect()
+}
+
 pub fn do_keep(names: &[String], add: bool) -> Res<String> {
-    let mut cfg = Config::load()?;
+    let (mut cfg, _lock) = Config::load_locked()?;
     if add {
         for n in names {
             if !cfg.keep.contains(n) {
@@ -280,7 +308,7 @@ pub fn do_keep(names: &[String], add: bool) -> Res<String> {
 }
 
 pub fn do_share(arg: &str) -> Res<String> {
-    let mut cfg = Config::load()?;
+    let (mut cfg, _lock) = Config::load_locked()?;
     if arg == "on" || arg == "off" {
         cfg.share = arg == "on";
         cfg.save()?;
@@ -290,7 +318,7 @@ pub fn do_share(arg: &str) -> Res<String> {
 }
 
 pub fn do_files(arg: &str) -> Res<String> {
-    let mut cfg = Config::load()?;
+    let (mut cfg, _lock) = Config::load_locked()?;
     if CLEAR_MODES.contains(&arg) {
         cfg.clear_files = arg.to_string();
         cfg.save()?;
@@ -302,7 +330,7 @@ pub fn do_files(arg: &str) -> Res<String> {
 }
 
 pub fn do_folder(arg: &str) -> Res<String> {
-    let mut cfg = Config::load()?;
+    let (mut cfg, _lock) = Config::load_locked()?;
     if !arg.is_empty() {
         let p = expanduser(arg);
         if !p.is_absolute() {

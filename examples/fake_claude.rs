@@ -30,7 +30,12 @@ fn main() {
             }
         }
         "add-json" => {
-            servers[rest[1].as_str()] = serde_json::from_str(rest[2]).unwrap();
+            let mut text = rest[2].clone();
+            if text == "-" {
+                text.clear();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).unwrap();
+            }
+            servers[rest[1].as_str()] = serde_json::from_str(&text).unwrap();
         }
         _ => {}
     }

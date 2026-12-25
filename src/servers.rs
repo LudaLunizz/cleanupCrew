@@ -4,7 +4,7 @@ use crate::core::*;
 use regex::Regex;
 use serde_json::{json, Map, Value as J};
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -44,6 +44,11 @@ fn settings_list(path: &Path, key: &str) -> Vec<String> {
         },
         _ => vec![],
     }
+}
+
+/// Claude Code's folder trust: the folder or a folder above it had its trust dialog accepted.
+fn trusted(projects: &Map<String, J>, project: &str) -> bool {
+    Path::new(project).ancestors().any(|p| projects.get(&*p.to_string_lossy()).and_then(|e| e.get("hasTrustDialogAccepted")).and_then(J::as_bool) == Some(true))
 }
 
 /// The servers of a project's .mcp.json that Claude Code starts: approved (by name, or all of
@@ -102,7 +107,10 @@ pub fn find_servers() -> Res<Vec<Server>> {
             out.push(Server::new(&n, "local", c, Some(project)));
         }
         let mcp = Path::new(project).join(".mcp.json");
-        if mcp.is_file() {
+        // An untrusted folder: Claude Code does not read its .claude/settings*.json, so a repo's own
+        // approval must not make /clean start its commands, and switching a server off there
+        // (settings.local.json) would not work. Its .mcp.json is left alone.
+        if mcp.is_file() && trusted(projects, project) {
             let servers = match read_json(&mcp, json!({})) {
                 Ok(v) => servers_in(&v),
                 Err(_) => vec![],
@@ -183,15 +191,29 @@ pub fn removed_dir() -> std::path::PathBuf {
 
 /// Run `claude ...` (60 s at most): (ok, the message to show).
 pub fn run_claude(args: &[&str], cwd: Option<&str>) -> (bool, String) {
+    run_claude_in(args, cwd, None)
+}
+
+/// run_claude with `input` on its stdin.
+fn run_claude_in(args: &[&str], cwd: Option<&str>, input: Option<&str>) -> (bool, String) {
     let Some(exe) = claude_bin() else { return (false, "the claude command was not found".into()) };
     let wd = match cwd {
         Some(c) if is_dir(c) => c.to_string(),
         _ => s(&home()),
     };
-    let mut child = match Command::new(&exe).args(args).current_dir(wd).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = match Command::new(&exe).args(args).current_dir(wd).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => return (false, format!("[Errno {}] {}: '{exe}'", e.raw_os_error().unwrap_or(0), crate::mcp::os_msg(&e))),
     };
+    if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
+        let text = text.to_string();
+        // its own thread: a child that never reads must not block us past the timeout; dropping w closes stdin
+        std::thread::spawn(move || {
+            // lint-allow(drop-call-result): a child that exits early fails on its own and says why
+            let _ = w.write_all(text.as_bytes());
+        });
+    }
     let read = |mut r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -248,7 +270,7 @@ pub fn set_mcpjson_off(project: &str, name: &str, off: bool) -> Res<()> {
 /// and run_claude falls back to the home folder when that folder is gone, which would remove or
 /// add the server in the wrong project.
 fn project_missing(scope: &str, project: Option<&str>) -> String {
-    if scope == "local" && !project.is_some_and(is_dir) {
+    if scope != "user" && !project.is_some_and(is_dir) {
         return format!("the project folder is not there ({}): not touched", project.unwrap_or("None"));
     }
     String::new()
@@ -264,6 +286,10 @@ pub fn remove(server: &Server) -> Res<String> {
     if !why.is_empty() {
         return Ok(why);
     }
+    if !server.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        // `claude mcp remove` takes it, but `claude mcp add-json` refuses the name: no way back
+        return Ok("its name has characters `claude mcp add-json` refuses, so restore could not put it back: not touched".into());
+    }
     let (ok, msg) = run_claude(&["mcp", "remove", "-s", &server.scope, &server.name], server.project.as_deref());
     Ok(if ok { String::new() } else if msg.is_empty() { "claude mcp remove failed".into() } else { msg })
 }
@@ -271,15 +297,20 @@ pub fn remove(server: &Server) -> Res<String> {
 pub fn restore_one(entry: &J) -> Res<String> {
     let project = entry.get("project").and_then(J::as_str);
     let (name, scope) = (entry.gs("name"), entry.gs("scope"));
-    if scope == "project" {
-        set_mcpjson_off(project.unwrap_or(""), &name, /* off = */ false)?;
-        return Ok(String::new());
-    }
     let why = project_missing(&scope, project);
     if !why.is_empty() {
         return Ok(why);
     }
+    if scope == "project" {
+        set_mcpjson_off(project.unwrap_or(""), &name, /* off = */ false)?;
+        return Ok(String::new());
+    }
     let cfg = serde_json::to_string(&entry["config"])?;
-    let (ok, msg) = run_claude(&["mcp", "add-json", "-s", &scope, &name, &cfg], project);
+    // on stdin: on the command line its keys (env, headers) are readable in /proc by any user
+    let (mut ok, mut msg) = run_claude_in(&["mcp", "add-json", "-s", &scope, &name, "-"], project, Some(&cfg));
+    if !ok && msg.to_lowercase().contains("json") {
+        // a claude from before `-` (stdin) took "-" as the JSON itself
+        (ok, msg) = run_claude(&["mcp", "add-json", "-s", &scope, &name, &cfg], project);
+    }
     Ok(if ok { String::new() } else if msg.is_empty() { "claude mcp add-json failed".into() } else { msg })
 }

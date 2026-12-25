@@ -3,7 +3,7 @@
 use crate::builds::*;
 use crate::core::*;
 use crate::counting::{etime_seconds, valid_sid};
-use crate::mcp::{cost_of, sse_events};
+use crate::mcp::{cost_of, origin, sse_events};
 use crate::servers::{expand_str, norm, protected_tool};
 use serde_json::json;
 use std::io::Cursor;
@@ -154,4 +154,26 @@ fn the_units_of_one_build_are_not_older_copies_of_each_other() {
     let paths: Vec<String> = cargo_inside(&dir.path().join("target"), t0 + 5.0 * day).iter().map(|i| i.gs("path")).collect();
     assert_eq!(paths.len(), 2, "{paths:?}");
     assert!(paths.iter().all(|p| p.contains("cccccccccccccccc")), "{paths:?}");
+}
+
+#[test]
+fn an_sse_endpoint_counts_as_the_same_host_only_by_scheme_host_and_port() {
+    assert_eq!(origin("https://Api.Example.com:8443/sse?x=1"), origin("https://api.example.com:8443/messages/"));
+    assert_ne!(origin("https://api.example.com/sse"), origin("https://evil.example/messages"));
+    assert_ne!(origin("https://api.example.com/sse"), origin("http://api.example.com/messages"));
+    assert_ne!(origin("https://api.example.com/sse"), origin("https://api.example.com:444/messages"));
+}
+
+#[test]
+fn write_text_never_follows_a_link_at_its_temp_name() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, "keep me").unwrap();
+    for n in 0..3 {
+        symlink(&victim, dir.path().join(format!(".out.json.{}.{n}.tmp", std::process::id()))).unwrap();
+    }
+    write_text(&dir.path().join("out.json"), "{}").unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    assert_eq!(std::fs::read_to_string(dir.path().join("out.json")).unwrap(), "{}");
 }
