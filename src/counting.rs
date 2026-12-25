@@ -147,7 +147,8 @@ pub fn uncount_session(state: &mut J, session_id: &str) {
     let rest: Vec<J> = c.ga("sessions").into_iter().filter(|x| x.as_str() != Some(session_id)).collect();
     state["cycle"]["sessions"] = J::Array(rest);
     state["cycle"]["saved"] = json!(c.gi("saved") - per);
-    let q: Vec<J> = state.ga("queue").into_iter().filter(|r| r.gs("sid") != session_id).collect();
+    // its /clear record stays: the /clear did happen
+    let q: Vec<J> = state.ga("queue").into_iter().filter(|r| r.gs("sid") != session_id || r.gs("kind") == "clear").collect();
     state["queue"] = J::Array(q);
     usage_log(&json!({"revoked_session_of_cycle": c.gi("n"), "tokens": -per}));
 }
@@ -195,6 +196,18 @@ fn usage_size(line: &[u8]) -> Option<i64> {
     (n > 0).then_some(n) // a turn without counts (an error message) says nothing
 }
 
+/// A /compact with no turn after it: the context is what the compaction left, not the turn before it.
+fn compact_size(line: &[u8]) -> Option<i64> {
+    if !line.windows(16).any(|w| w == b"compact_boundary") {
+        return None;
+    }
+    let d: J = serde_json::from_slice(line).ok()?;
+    if d.get("type").and_then(J::as_str) != Some("system") || d.get("subtype").and_then(J::as_str) != Some("compact_boundary") {
+        return None;
+    }
+    Some(d.get("compactMetadata").and_then(|m| m.get("postTokens")).and_then(J::as_i64).unwrap_or(0).max(0))
+}
+
 /// The context a conversation had at its end: input + cache read + cache write + output of its
 /// last main-thread turn, as Claude Code logged them. Read from the end of the file, so a long
 /// transcript costs no more than a short one. 0 when there was no turn.
@@ -214,7 +227,7 @@ pub fn context_size(transcript: &Path) -> i64 {
         let (first, tail) = if pos > 0 { (lines[0].to_vec(), &lines[1..]) } else { (vec![], &lines[..]) };
         for line in tail.iter().rev() {
             if line.iter().any(|b| !b.is_ascii_whitespace()) {
-                if let Some(n) = usage_size(line) {
+                if let Some(n) = usage_size(line).or_else(|| compact_size(line)) {
                     return n;
                 }
             }

@@ -94,7 +94,8 @@ fn run(argv: &[String]) -> Res<i32> {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // lossy, not args(): that panics on a path that is not UTF-8
+    let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match run(&argv) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

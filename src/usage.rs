@@ -88,6 +88,11 @@ fn post(url: &str, body: &J) -> Result<J, String> {
 }
 
 pub fn do_send(dry_run: bool) -> Res<String> {
+    // sessions that start together each start a send: one sends, the others would post the same records
+    let _sending = if dry_run { None } else { Lock::try_take(".send-lock")? };
+    if !dry_run && _sending.is_none() {
+        return Ok("cleanupCrew: a send is running already.".into());
+    }
     let cfg = Config::load()?;
     install_id()?; // made at the first send, as it always was
     let oldest = days_ago(DAY_BACK - 1); // a day of slack
