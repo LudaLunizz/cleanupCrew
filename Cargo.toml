@@ -1,6 +1,6 @@
 [package]
 name = "cleanup-crew"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 rust-version = "1.89"
 description = "/clean for Claude Code: removes your own MCP servers and counts the tokens it saves"
