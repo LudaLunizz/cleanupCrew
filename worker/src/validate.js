@@ -15,7 +15,7 @@ export const DAY_SESSIONS_MAX = 200; // sessions one install may add per day
 export const DAY_CLEARS_MAX = 200; // /clear records one install may add per day
 // Records of one kind all installs together may add per day. A new install id costs nothing,
 // so this is what keeps D1's daily write quota (100,000 rows on the free plan) safe: a record
-// writes 3 to 4 rows with its indexes.
+// writes 4 to 6 rows with its indexes and the running totals (10,000 records: at most 60,000).
 export const DAY_TOTAL_MAX = 5000;
 export const CLEAR_TOKENS_MAX = 2_000_000; // context of one conversation: no context window is bigger
 

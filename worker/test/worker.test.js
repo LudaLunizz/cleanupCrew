@@ -237,6 +237,69 @@ test("all installs together add at most DAY_TOTAL_MAX records a day; past days a
   assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM added_per_day WHERE day < ?").get(day).n, 0);
 });
 
+test("requests at the same moment cannot pass the day's room together", async () => {
+  const env = { DB: fakeD1() };
+  const many = (from, n) => Array.from({ length: n }, (_, i) => rec({ seq: from + i }));
+  // 30 requests of 200 new records each, all at once: one install's room is 200
+  const res = await Promise.all(Array.from({ length: 30 }, (_, k) => post(body(...many(1 + k * 200, 200)), env)));
+  assert.equal(res.filter((r) => r.status === 200).length, 1);
+  assert.equal(count(env), DAY_SESSIONS_MAX);
+  // the same 200 records from 5 requests at once: stored once, and the room counts them once
+  const env2 = { DB: fakeD1() };
+  await Promise.all(Array.from({ length: 5 }, () => post(body(...many(1, 100)), env2)));
+  assert.equal(count(env2), 100);
+  const n = env2.DB.db.prepare("SELECT n FROM added_per_day WHERE id = ? AND kind = 'sessions'").get(ID).n;
+  assert.ok(n <= 100, `room taken ${n}`);
+});
+
+test("a failed insert gives its room back", async () => {
+  const env = { DB: fakeD1() };
+  const batch = env.DB.batch.bind(env.DB);
+  env.DB.batch = async (stmts) => {
+    if (stmts.some((s) => /^INSERT OR IGNORE INTO sessions/.test(s.sql))) throw new Error("D1 over quota");
+    return batch(stmts);
+  };
+  await assert.rejects(post(body(rec({ seq: 1 }), rec({ seq: 2 })), env));
+  assert.equal(env.DB.db.prepare("SELECT COALESCE(SUM(n), 0) AS n FROM added_per_day").get().n, 0);
+});
+
+test("the running totals match a full count after inserts and deletes", async () => {
+  const env = { DB: fakeD1() };
+  const ids = ["0123456789abcdef", "fedcba9876543210", ID];
+  let seq = 1;
+  for (let k = 0; k < 40; k++) {
+    const id = ids[k % 3];
+    if (k % 2) await post(body(rec({ id, seq: seq++, cycle: k % 4, tokens: k, full_tokens: 2 * k, exact: k % 2 })), env);
+    else await postClears(clears({ id, seq: seq++, tokens: 10 + k }), env);
+  }
+  const db = env.DB.db;
+  const scan = () => ({
+    installs: db.prepare("SELECT COUNT(*) AS n FROM (SELECT id FROM sessions UNION SELECT id FROM clears)").get().n,
+    sessions: db.prepare("SELECT COUNT(*) AS n FROM sessions").get().n,
+    cycles: db.prepare("SELECT COUNT(*) AS n FROM (SELECT DISTINCT id, cycle FROM sessions)").get().n,
+    tokens_saved: db.prepare("SELECT COALESCE(SUM(tokens), 0) AS n FROM sessions").get().n,
+    full_tokens_saved: db.prepare("SELECT COALESCE(SUM(full_tokens), 0) AS n FROM sessions").get().n,
+    exact_sessions: db.prepare("SELECT COALESCE(SUM(exact), 0) AS n FROM sessions").get().n,
+    clears: db.prepare("SELECT COUNT(*) AS n FROM clears").get().n,
+    context_cleared: db.prepare("SELECT COALESCE(SUM(tokens), 0) AS n FROM clears").get().n,
+  });
+  const kept = () => {
+    const { k, ...t } = db.prepare("SELECT * FROM totals").get();
+    return t;
+  };
+  assert.deepEqual(kept(), scan());
+  db.exec("DELETE FROM sessions WHERE id = '0123456789abcdef' AND cycle = 1");
+  assert.deepEqual(kept(), scan());
+  db.exec("DELETE FROM sessions WHERE id = 'fedcba9876543210'; DELETE FROM clears WHERE id = 'fedcba9876543210'");
+  assert.deepEqual(kept(), scan());
+  // running schema.sql again (after an update) changes nothing, and a first run counts what is there
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  assert.deepEqual(kept(), scan());
+  db.exec("DELETE FROM totals");
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  assert.deepEqual(kept(), scan());
+});
+
 test("wrong method, content type, JSON and size", async () => {
   const env = { DB: fakeD1() };
   assert.equal((await get("/v1/usage", env)).status, 405);
@@ -272,14 +335,14 @@ test("GETs at the same moment share one read; a failing read falls back to the l
   const prepare = env.DB.prepare.bind(env.DB);
   env.DB.prepare = (sql) => {
     const s = prepare(sql);
-    if (!/^\s*SELECT/i.test(sql) || /WHERE/.test(sql)) return s; // the totals have no WHERE
+    if (!/FROM totals/.test(sql)) return s;
     reads += 1;
     return { ...s, first: async () => { if (fail) throw new Error("D1 over quota"); return s.first(); } };
   };
   await post(body(rec({ tokens: 1000, full_tokens: 9000 })), env);
   const all = await Promise.all(["/v1/stats", "/v1/badge/saved.svg", "/v1/stats"].map((p) => get(p, env)));
   assert.deepEqual(all.map((r) => r.status), [200, 200, 200]);
-  assert.equal(reads, 3); // STATS, CLEAR_STATS, INSTALLS: once for the three
+  assert.equal(reads, 1); // once for the three
   fail = true;
   await post(body(rec({ seq: 2, tokens: 1000, full_tokens: 9000 })), env); // new row: the cache is dropped
   const res = await get("/v1/stats", env);
@@ -292,16 +355,16 @@ test("a burst of GETs reads the totals once; a POST with new rows shows at once"
   let reads = 0;
   const prepare = env.DB.prepare.bind(env.DB);
   env.DB.prepare = (sql) => {
-    if (/^\s*SELECT/i.test(sql) && !/WHERE/.test(sql)) reads += 1; // the totals have no WHERE
+    if (/FROM totals/.test(sql)) reads += 1;
     return prepare(sql);
   };
   for (const p of ["/v1/stats", "/v1/badge/saved", "/v1/badge/sessions.svg", "/v1/stats"]) {
     assert.equal((await get(p, env)).status, 200, p);
   }
-  assert.equal(reads, 3); // STATS, CLEAR_STATS, INSTALLS: once
+  assert.equal(reads, 1);
   await post(body(rec({ tokens: 1000, full_tokens: 9000 })), env);
   assert.equal((await (await get("/v1/stats", env)).json()).sessions, 1);
-  assert.equal(reads, 6);
+  assert.equal(reads, 2);
 });
 
 test("stats are totals only", async () => {
