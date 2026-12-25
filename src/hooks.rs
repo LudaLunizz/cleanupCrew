@@ -153,7 +153,7 @@ fn run_hook(event: &str) -> Res<()> {
 
 const COMMAND_MD: &str = r#"---
 description: Remove excess MCP servers and count the tokens it saves (cleanupCrew)
-argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | files off|move|delete | folder PATH | share on|off | builds [delete|folder PATH]]"
+argument-hint: "[dry | stats | restore [NAME|all] | keep NAME | unkeep NAME | files off|move|delete | folder PATH | share on|off | send | builds [delete | folder PATH | unfolder PATH | days N | tracked]]"
 disable-model-invocation: true
 ---
 The cleanupCrew hook handles /clean before it reaches you, so you normally never see this.

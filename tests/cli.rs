@@ -577,17 +577,28 @@ fn the_payload_is_accepted_by_the_worker_validation() {
     fx.hook("session-end", json!({"session_id": SID2, "reason": "other"}));
     let payload: Value = serde_json::from_str(&fx.run(&["send", "--dry-run"])).unwrap();
     let check = format!(
-        "import {{ parsePayload }} from '{}'; let s=''; process.stdin.on('data',d=>s+=d).on('end',()=>{{ const r=parsePayload(JSON.parse(s)['/v1/usage'], Date.now()); if(!r.ok) {{ console.error(JSON.stringify(r)); process.exit(1); }} }});",
-        validate.display()
+        "import {{ parsePayload }} from '{}'; let s=''; process.stdin.on('data',d=>s+=d).on('end',()=>{{ const r=parsePayload(JSON.parse(s)['/v1/usage'], {}); if(r.error || !r.rows.length) {{ console.error(JSON.stringify(r)); process.exit(1); }} }});",
+        validate.display(),
+        NOW * 1000.0 // the Worker's clock = the test clock, so the day check is real
     );
     let mut child = Command::new(node).args(["--input-type=module", "-e", &check]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
-    // the Worker refuses days far from today: the fixed test clock may be outside its window
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        assert!(why.contains("day") || why.contains("parsePayload"), "{why}");
-    }
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_new_state_gets_a_new_install_id() {
+    // its records are numbered from 0 again: under the old id the Worker would drop them as sent already
+    let fx = Fx::new();
+    fx.hook("prompt", json!({"session_id": SID2, "prompt": "hi"}));
+    let id = fx.data().join("usage-id");
+    fs::write(&id, "0123456789abcdef\n").unwrap();
+    fx.hook("prompt", json!({"session_id": SID2, "prompt": "again"}));
+    assert!(id.exists(), "a state that is there keeps the id");
+    fs::write(fx.data().join("state.json"), "{cut sh").unwrap();
+    fx.hook("prompt", json!({"session_id": SID2, "prompt": "after"}));
+    assert!(!id.exists(), "a broken state.json was set aside: the old id must go");
 }
 
 #[test]

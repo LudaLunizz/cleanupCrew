@@ -585,7 +585,11 @@ pub fn with_state<T>(f: impl FnOnce(&mut J) -> T) -> Res<T> {
     o.entry("cycle").or_insert(J::Null);
     o.entry("history").or_insert(json!([]));
     o.entry("queue").or_insert(json!([]));
-    o.entry("seq").or_insert(json!(0));
+    if !o.contains_key("seq") {
+        // seq starts again at 0: under the old install id the Worker already has those (id, seq), and drops them
+        remove_noted(&data_dir().join("usage-id"));
+        o.insert("seq".into(), json!(0));
+    }
     o.entry("sent").or_insert(json!(0));
     o.entry("clears").or_insert(json!({"count": 0, "tokens": 0, "recent": []}));
     let out = f(&mut state);

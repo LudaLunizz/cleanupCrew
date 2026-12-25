@@ -25,12 +25,15 @@ const KINDS = {
 };
 const insertSql = (k) =>
   `INSERT OR IGNORE INTO ${k.table} (${k.cols.join(", ")}) VALUES (${k.cols.map((_, i) => `?${i + 1}`).join(", ")})`;
-const STATS =
-  // TOTAL, not SUM: an integer SUM that overflows is an error, and the stats would fail for good
-  "SELECT COUNT(DISTINCT id) AS installs, COUNT(*) AS sessions, COUNT(DISTINCT id || ':' || cycle) AS cycles, " +
-  "TOTAL(tokens) AS tokens_saved, TOTAL(full_tokens) AS full_tokens_saved, TOTAL(exact) AS exact_sessions FROM sessions";
-const CLEAR_STATS = "SELECT COUNT(*) AS clears, TOTAL(tokens) AS context_cleared FROM clears";
-const INSTALLS = "SELECT COUNT(*) AS installs FROM (SELECT id FROM sessions UNION SELECT id FROM clears)";
+// One row, kept up to date by the triggers in schema.sql.
+const TOTALS =
+  "SELECT installs, sessions, cycles, tokens_saved, full_tokens_saved, exact_sessions, clears, context_cleared FROM totals WHERE k = 1";
+// Takes n records of room, or nothing when they do not fit under max. One statement, so two
+// requests at the same moment cannot both pass the cap.
+const RESERVE =
+  "INSERT INTO added_per_day (day, id, kind, n) SELECT ?1, ?2, ?3, ?4 WHERE ?4 <= ?5 " +
+  "ON CONFLICT (day, id, kind) DO UPDATE SET n = n + ?4 WHERE n + ?4 <= ?5";
+const GIVE_BACK = "UPDATE added_per_day SET n = n - ?4 WHERE day = ?1 AND id = ?2 AND kind = ?3";
 const BADGES = {
   saved: { label: "est. tokens saved", key: "tokens_saved", color: "brightgreen", hex: "#4c1" },
   sessions: { label: "clean sessions", key: "sessions", color: "blue", hex: "#007ec6" },
@@ -146,46 +149,50 @@ async function receive(request, env, kind) {
 
   // Room by the server's day, not the record's: one install adds at most kind.dayMax records a
   // day, all installs together DAY_TOTAL_MAX. Anyone can post, so this keeps forged ids from
-  // filling D1. A request over the room is refused whole with 429: the client keeps its queue
-  // and sends it again later, so a real user loses nothing.
-  // shortcut: requests at the same moment can pass the room by one request each; a D1-side check if that is ever abused.
+  // filling D1. The room is taken before the insert, so requests at the same moment cannot pass
+  // it. A request over the room is refused whole with 429: the client keeps its queue and sends
+  // it again later. (Forged ids can still fill the day's total room; a real record is only lost
+  // when that goes on until it is DAY_BACK days old.)
   const today = new Date().toISOString().slice(0, 10);
-  if (fresh.length) {
-    const got = await env.DB.prepare(`SELECT id, n FROM added_per_day WHERE day = ?1 AND kind = ?2 AND id IN (?3, '*')`)
-      .bind(today, kind.table, id).all();
-    const n = new Map((got.results ?? []).map((x) => [x.id, x.n]));
-    const full = (n.get(id) ?? 0) + fresh.length > kind.dayMax ? "this install's" : (n.get("*") ?? 0) + fresh.length > DAY_TOTAL_MAX ? "all installs'" : "";
-    if (full) {
-      const tomorrow = 86_400 - (Math.floor(Date.now() / 1000) % 86_400);
-      return json({ ok: false, error: `${full} room for today is used up: send again tomorrow` }, 429, {
-        "retry-after": String(tomorrow),
-        "cache-control": "no-store",
-      });
-    }
+  if (!fresh.length) return json({ ok: true, received: rows.length, new: 0 }, 200, { "cache-control": "no-store" });
+  const room = (who, n, max) => env.DB.prepare(RESERVE).bind(today, who, kind.table, n, max);
+  const giveBack = (who, n) => env.DB.prepare(GIVE_BACK).bind(today, who, kind.table, n);
+  const [own, all] = await env.DB.batch([
+    room(id, fresh.length, kind.dayMax),
+    room("*", fresh.length, DAY_TOTAL_MAX),
+    env.DB.prepare("DELETE FROM added_per_day WHERE day < ?1").bind(today),
+  ]);
+  const ownOk = own.meta?.changes > 0, allOk = all.meta?.changes > 0;
+  if (!ownOk || !allOk) {
+    await env.DB.batch([ownOk && giveBack(id, fresh.length), allOk && giveBack("*", fresh.length)].filter(Boolean));
+    const tomorrow = 86_400 - (Math.floor(Date.now() / 1000) % 86_400);
+    return json({ ok: false, error: `${ownOk ? "all installs'" : "this install's"} room for today is used up: send again tomorrow` }, 429, {
+      "retry-after": String(tomorrow),
+      "cache-control": "no-store",
+    });
   }
 
   const insert = insertSql(kind);
   const statements = fresh.map((r) => env.DB.prepare(insert).bind(...kind.cols.map((c) => r[c])));
   let added = 0;
-  for (let i = 0; i < statements.length; i += CHUNK) {
-    const results = await env.DB.batch(statements.slice(i, i + CHUNK));
-    for (const res of results) added += res.meta?.changes ?? 0;
-  }
-  if (added) {
-    const bump = "INSERT INTO added_per_day (day, id, kind, n) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (day, id, kind) DO UPDATE SET n = n + ?4";
-    await env.DB.batch([
-      env.DB.prepare(bump).bind(today, id, kind.table, added),
-      env.DB.prepare(bump).bind(today, "*", kind.table, added),
-      env.DB.prepare("DELETE FROM added_per_day WHERE day < ?1").bind(today),
-    ]);
+  try {
+    // each batch is one transaction: a chunk is stored whole or not at all
+    for (let i = 0; i < statements.length; i += CHUNK) {
+      const results = await env.DB.batch(statements.slice(i, i + CHUNK));
+      for (const res of results) added += res.meta?.changes ?? 0;
+    }
+  } finally {
+    // room taken for records that were not stored (stored by a request at the same moment, or an error)
+    const unused = fresh.length - added;
+    if (unused) await env.DB.batch([giveBack(id, unused), giveBack("*", unused)]);
   }
   if (added && kept) kept = { ...kept, at: 0, pending: undefined }; // read again at once; the old totals stay as the fallback
   return json({ ok: true, received: rows.length, new: added }, 200, { "cache-control": "no-store" });
 }
 
-// Every GET (stats and 6 badges) needs the totals, three full-table scans. Kept per isolate for
-// CACHE_SECONDS, so a burst of badge hits costs one read, not one per hit: the D1 read quota is
-// shared with the POSTs. (The Cache API does nothing on workers.dev, so it is kept in memory.)
+// Every GET (stats and 6 badges) needs the totals (one row). Kept per isolate for
+// CACHE_SECONDS, so a burst of badge hits costs one read, not one per hit.
+// (The Cache API does nothing on workers.dev, so it is kept in memory.)
 // A burst that arrives while the read runs waits for that one read (`pending`).
 let kept = null; // { at, env, db, value, pending }
 
@@ -211,19 +218,9 @@ async function totals(env) {
 }
 
 async function readTotals(env) {
-  const row = await env.DB.prepare(STATS).first();
-  const cl = await env.DB.prepare(CLEAR_STATS).first();
-  const all = await env.DB.prepare(INSTALLS).first();
-  return {
-    installs: all.installs,
-    sessions: row.sessions,
-    cycles: row.cycles,
-    tokens_saved: Math.round(row.tokens_saved),
-    full_tokens_saved: Math.round(row.full_tokens_saved),
-    exact_sessions: Math.round(row.exact_sessions),
-    clears: cl.clears,
-    context_cleared: Math.round(cl.context_cleared),
-  };
+  const row = await env.DB.prepare(TOTALS).first();
+  if (!row) throw new Error("no totals row: run schema.sql before deploying");
+  return row;
 }
 
 // 300 s is the shortest cache shields.io accepts; the stats and .svg badges use the same.

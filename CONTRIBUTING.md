@@ -11,7 +11,7 @@ commands; the [README](README.md) says what cleanupCrew does.
 | `tests/cli.rs`, `examples/` | end-to-end tests of the real binary with a fake `claude` CLI and fake MCP servers (`examples/`); never touches your real config |
 | `worker/` | the opt-in usage receiver (Cloudflare Worker + D1, plain JavaScript) |
 
-Needed: Rust 1.89+ (`cargo`), Node 22.13+ for the Worker tests and for the check of the usage payload against `worker/src/validate.js` (skipped without `node`).
+Needed: Rust 1.89+ (`cargo`), Node 22.13+ for the Worker tests and for the check of the usage payload against `worker/src/validate.js` (that test fails without `node`).
 
 ## Before you open a pull request
 

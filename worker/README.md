@@ -44,7 +44,8 @@ To keep forged install ids from filling the database, it counts new records per 
 own clock (UTC), whatever `day` the records carry: one install adds at most 200 sessions a
 day, all installs together at most 5,000. A request that would go over is refused whole with
 429 and a `retry-after` until midnight UTC; the client keeps its queue and sends it again
-later, so nothing is lost. Resent records do not count. The reply:
+later. Resent records do not count. Made-up ids can still fill the day's total room, so a
+record is lost only if that goes on every day until the record is 30 days old. The reply:
 
 ```json
 {"ok": true, "received": 2, "new": 2}
@@ -83,6 +84,7 @@ cached for 300 seconds. Anything else is 404.
 Kept: the random install id, the log number, the day, and the counts above. For the caps,
 the table `added_per_day` keeps today's number of new records per install id; rows of past
 days are deleted.
+The table `totals` keeps the running sums behind `/v1/stats` (no ids in it).
 
 Not kept: IP address, headers, user agent, server or tool names, paths, GitHub login. The
 code never reads them (the rate limiter uses the IP only as its key), and `observability`
@@ -118,7 +120,9 @@ npx wrangler d1 execute cleanup-crew-usage --remote --command \
 ```
 
 After an update of the Worker, run `schema.sql` again (the `d1 execute ... --file` line
-above) before `wrangler deploy`: it only adds the tables that are missing.
+above) before `wrangler deploy`: it only adds the tables, index and triggers that are missing.
+The first run that adds the `totals` table counts the rows already there; from then on the
+triggers keep it up to date, also when you delete an install's rows.
 
 The totals are kept for up to 5 minutes per Worker instance, so the badges show it after that.
 
